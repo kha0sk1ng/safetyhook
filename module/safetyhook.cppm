@@ -23,6 +23,9 @@ export {
     using safetyhook::create_vm;
     using safetyhook::create_vmt;
 
+    // in_flight.hpp
+    using safetyhook::InFlight;
+
     // inline_hook.hpp
     using safetyhook::InlineHook;
 
@@ -33,10 +36,10 @@ export {
     // os.hpp
     using safetyhook::fix_ip;
     using safetyhook::OsError;
+    using safetyhook::shutdown;
     using safetyhook::system_info;
     using safetyhook::SystemInfo;
     using safetyhook::ThreadContext;
-    using safetyhook::shutdown;
     using safetyhook::trap_threads;
     using safetyhook::VM_ACCESS_R;
     using safetyhook::VM_ACCESS_RW;

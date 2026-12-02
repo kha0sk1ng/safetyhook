@@ -4,6 +4,7 @@
 #pragma once
 
 #ifndef SAFETYHOOK_USE_CXXMODULES
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -16,6 +17,7 @@ import std.compat;
 
 #include "safetyhook/allocator.hpp"
 #include "safetyhook/common.hpp"
+#include "safetyhook/in_flight.hpp"
 #include "safetyhook/utility.hpp"
 
 namespace safetyhook {
@@ -185,6 +187,13 @@ public:
     /// @details This will restore the original function and remove the hook.
     /// @note This is called automatically in the destructor.
     void reset();
+
+    /// @brief Unhooks, waits for threads inside the hook to leave, then releases the trampoline.
+    /// @details Restores the target, waits up to `timeout` for `in_flight` to become idle and frees the trampoline only
+    /// if it did. On timeout the trampoline is leaked on purpose, because a thread may still return into it.
+    /// @return true if nobody was inside the hook, false if the trampoline was leaked.
+    /// @note Do not call this from a thread that holds a guard of `in_flight`.
+    bool reset_after(InFlight& in_flight, std::chrono::milliseconds timeout);
 
     /// @brief Get a pointer to the target.
     /// @return A pointer to the target.

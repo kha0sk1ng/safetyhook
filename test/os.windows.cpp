@@ -284,3 +284,58 @@ TEST(InlineHookTarget, FunctionEndingAtTheLastReadableByteOfAPageIsHookable) {
     hook->reset();
     VirtualFree(base, 0, MEM_RELEASE);
 }
+
+TEST(HookInFlight, InlineResetAfterFreesTrampolineWhenNobodyIsInside) {
+    CodePage page;
+    auto allocator = safetyhook::Allocator::create();
+    auto hook = safetyhook::InlineHook::create(allocator, page.code, hooked_fn);
+    allocator.reset();
+    ASSERT_TRUE(hook.has_value());
+
+    auto* trampoline = hook->trampoline().data();
+    safetyhook::InFlight in_flight;
+
+    EXPECT_TRUE(hook->reset_after(in_flight, std::chrono::milliseconds{100}));
+    EXPECT_EQ(page.code[0], 0xB8);
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    ASSERT_NE(VirtualQuery(trampoline, &mbi, sizeof(mbi)), 0u);
+    EXPECT_NE(mbi.State, static_cast<DWORD>(MEM_COMMIT));
+}
+
+TEST(HookInFlight, InlineResetAfterKeepsTrampolineWhileSomebodyIsInside) {
+    CodePage page;
+    auto allocator = safetyhook::Allocator::create();
+    auto hook = safetyhook::InlineHook::create(allocator, page.code, hooked_fn);
+    allocator.reset();
+    ASSERT_TRUE(hook.has_value());
+
+    auto* trampoline = hook->trampoline().data();
+    safetyhook::InFlight in_flight;
+    auto guard = in_flight.enter();
+
+    // A thread is still running inside the hook: the target is restored, but the trampoline it will return through
+    // must stay mapped.
+    EXPECT_FALSE(hook->reset_after(in_flight, std::chrono::milliseconds{20}));
+    EXPECT_EQ(page.code[0], 0xB8);
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    ASSERT_NE(VirtualQuery(trampoline, &mbi, sizeof(mbi)), 0u);
+    EXPECT_EQ(mbi.State, static_cast<DWORD>(MEM_COMMIT));
+}
+
+TEST(HookInFlight, MidResetAfterReportsTimeoutAndRestoresTarget) {
+    CodePage page;
+    auto hook = safetyhook::MidHook::create(page.code, +[](safetyhook::Context&) {});
+    ASSERT_TRUE(hook.has_value());
+    ASSERT_NE(page.code[0], 0xB8);
+
+    safetyhook::InFlight in_flight;
+    auto guard = in_flight.enter();
+
+    EXPECT_FALSE(hook->reset_after(in_flight, std::chrono::milliseconds{20}));
+    EXPECT_EQ(page.code[0], 0xB8);
+
+    guard = {};
+    EXPECT_TRUE(hook->reset_after(in_flight, std::chrono::milliseconds{20}));
+}

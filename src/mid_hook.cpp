@@ -132,6 +132,21 @@ void MidHook::reset() {
     *this = {};
 }
 
+bool MidHook::reset_after(InFlight& in_flight, std::chrono::milliseconds timeout) {
+    // Restore the target first so no new thread enters, then give the ones already inside time to leave.
+    [[maybe_unused]] auto disable_result = disable();
+    const auto drained = in_flight.wait_idle(timeout);
+
+    if (!drained) {
+        [[maybe_unused]] auto* leaked = new Allocation{std::move(m_stub)};
+        m_hook.reset_after(in_flight, std::chrono::milliseconds{0});
+    }
+
+    reset();
+
+    return drained;
+}
+
 std::expected<void, MidHook::Error> MidHook::setup(
     const std::shared_ptr<Allocator>& allocator, uint8_t* target, MidHookFn destination_fn) {
     m_target = target;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "safetyhook/easy.hpp"
+#include "safetyhook/in_flight.hpp"
 #include "safetyhook/inline_hook.hpp"
 #include "safetyhook/mid_hook.hpp"
 #include "safetyhook/os.hpp"
