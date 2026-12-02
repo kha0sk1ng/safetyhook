@@ -54,6 +54,38 @@ public:
             InlineHook::Error inline_hook_error; ///< InlineHook error information.
         };
 
+        /// @brief The name of the error, for logs. A BAD_INLINE_HOOK error also names the inner error. Points to a
+        /// string literal.
+        [[nodiscard]] const char* name() const noexcept {
+            switch (type) {
+            case BAD_ALLOCATION:
+                return "bad_allocation";
+            case BAD_INLINE_HOOK:
+                switch (inline_hook_error.type) {
+                case InlineHook::Error::BAD_ALLOCATION:
+                    return "bad_inline_hook:bad_allocation";
+                case InlineHook::Error::FAILED_TO_DECODE_INSTRUCTION:
+                    return "bad_inline_hook:failed_to_decode_instruction";
+                case InlineHook::Error::SHORT_JUMP_IN_TRAMPOLINE:
+                    return "bad_inline_hook:short_jump_in_trampoline";
+                case InlineHook::Error::IP_RELATIVE_INSTRUCTION_OUT_OF_RANGE:
+                    return "bad_inline_hook:ip_relative_instruction_out_of_range";
+                case InlineHook::Error::UNSUPPORTED_INSTRUCTION_IN_TRAMPOLINE:
+                    return "bad_inline_hook:unsupported_instruction_in_trampoline";
+                case InlineHook::Error::FAILED_TO_UNPROTECT:
+                    return "bad_inline_hook:failed_to_unprotect";
+                case InlineHook::Error::NOT_ENOUGH_SPACE:
+                    return "bad_inline_hook:not_enough_space";
+                case InlineHook::Error::TARGET_MODIFIED:
+                    return "bad_inline_hook:target_modified";
+                }
+
+                return "bad_inline_hook";
+            }
+
+            return "unknown";
+        }
+
         /// @brief Create a BAD_ALLOCATION error.
         /// @param err The Allocator::Error that failed.
         /// @return The new BAD_ALLOCATION error.

@@ -45,6 +45,30 @@ public:
             uint8_t* ip;                      ///< IP of the problematic instruction.
         };
 
+        /// @brief The name of the error type, for logs. Points to a string literal.
+        [[nodiscard]] const char* name() const noexcept {
+            switch (type) {
+            case BAD_ALLOCATION:
+                return "bad_allocation";
+            case FAILED_TO_DECODE_INSTRUCTION:
+                return "failed_to_decode_instruction";
+            case SHORT_JUMP_IN_TRAMPOLINE:
+                return "short_jump_in_trampoline";
+            case IP_RELATIVE_INSTRUCTION_OUT_OF_RANGE:
+                return "ip_relative_instruction_out_of_range";
+            case UNSUPPORTED_INSTRUCTION_IN_TRAMPOLINE:
+                return "unsupported_instruction_in_trampoline";
+            case FAILED_TO_UNPROTECT:
+                return "failed_to_unprotect";
+            case NOT_ENOUGH_SPACE:
+                return "not_enough_space";
+            case TARGET_MODIFIED:
+                return "target_modified";
+            }
+
+            return "unknown";
+        }
+
         /// @brief Create a BAD_ALLOCATION error.
         /// @param err The Allocator::Error that failed.
         /// @return The new BAD_ALLOCATION error.
