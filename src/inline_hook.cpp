@@ -257,16 +257,31 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
     return {};
 }
 
+// True if [ip, end) holds only int3/nop instructions, i.e. the alignment padding compilers put between functions.
+static bool is_padding(uint8_t* ip, const uint8_t* end) {
+    ZydisDecodedInstruction ix{};
+
+    while (ip < end) {
+        if (!decode(&ix, ip) || (ix.mnemonic != ZYDIS_MNEMONIC_INT3 && ix.mnemonic != ZYDIS_MNEMONIC_NOP)) {
+            return false;
+        }
+
+        ip += ix.length;
+    }
+
+    return true;
+}
+
 // True if `ix` is a ret reached straight from the function entry while the hook still needs bytes up to `end` that are
-// not int3 padding: those bytes most likely belong to the next function. After a branch the ret may just be a skipped
-// early exit with the real code behind it, so `saw_branch` turns the check off.
+// not int3/nop padding: those bytes most likely belong to the next function. After a branch the ret may just be a
+// skipped early exit with the real code behind it, so `saw_branch` turns the check off.
 static bool steals_past_function_end(
-    const ZydisDecodedInstruction& ix, const uint8_t* ip, const uint8_t* end, bool saw_branch) {
+    const ZydisDecodedInstruction& ix, uint8_t* ip, const uint8_t* end, bool saw_branch) {
     if (saw_branch || ix.mnemonic != ZYDIS_MNEMONIC_RET) {
         return false;
     }
 
-    return std::any_of(ip + ix.length, end, [](uint8_t byte) { return byte != 0xCC; });
+    return !is_padding(ip + ix.length, end);
 }
 
 // True for the short branches that have no 0F-prefixed near form: loopne, loope, loop and jrcxz/jecxz.
@@ -374,8 +389,13 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
         return false;
     };
 
-    const auto fits_disp32 = [](ptrdiff_t disp) {
-        return static_cast<int64_t>(disp) >= INT32_MIN && static_cast<int64_t>(disp) <= INT32_MAX;
+    const auto fits_disp32 = []([[maybe_unused]] ptrdiff_t disp) {
+        // On 32-bit targets every displacement fits, and comparing would only trigger -Wtype-limits.
+        if constexpr (sizeof(ptrdiff_t) <= sizeof(int32_t)) {
+            return true;
+        } else {
+            return disp >= INT32_MIN && disp <= INT32_MAX;
+        }
     };
 
     const auto fail = [&](Error error) {

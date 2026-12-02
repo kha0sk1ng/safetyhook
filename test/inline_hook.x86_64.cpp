@@ -73,6 +73,8 @@ TEST(InlineHookX64, FunctionWithNoNearbyMemoryIsHooked) {
 #endif
 
     cg.ret();
+    cg.int3(); // Alignment padding like a compiler emits: the 14-byte far jump reaches past this short function.
+    cg.nop(16, false);
 
     auto fn = reinterpret_cast<int (*)(int)>(const_cast<uint8_t*>(start.getAddress()));
 

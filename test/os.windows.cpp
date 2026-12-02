@@ -2,7 +2,9 @@
 #include <atomic>
 #include <cstdint>
 
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <Windows.h>
 
 #include <gtest/gtest.h>
@@ -338,4 +340,14 @@ TEST(HookInFlight, MidResetAfterReportsTimeoutAndRestoresTarget) {
 
     guard = {};
     EXPECT_TRUE(hook->reset_after(in_flight, std::chrono::milliseconds{20}));
+}
+
+TEST(InlineHookTarget, ReturnFollowedByNopPaddingIsHookable) {
+    CodePage page;
+    // gcc/clang pad with multi-byte nops instead of int3.
+    poke(page.code, {0xC3, 0x0F, 0x1F, 0x00, 0x66, 0x90, 0x90, 0x90});
+
+    auto hook = safetyhook::InlineHook::create(page.code, hooked_fn, safetyhook::InlineHook::StartDisabled);
+
+    EXPECT_TRUE(hook.has_value());
 }
