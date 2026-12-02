@@ -138,7 +138,7 @@ void Allocator::internal_free(uint8_t* address, size_t size) {
     size = align_up(size, 2);
 
     for (const auto& allocation : m_memory) {
-        if (allocation->address > address || allocation->address + allocation->size < address) {
+        if (allocation->address > address || allocation->address + allocation->size <= address) {
             continue;
         }
 
@@ -221,45 +221,67 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
     search_start = std::max(search_start, si.min_address);
     search_end = std::min(search_end, si.max_address);
     desired_address = align_up(desired_address, si.allocation_granularity);
-    VmBasicInfo mbi{};
+    // vm_query reports the region size counted from the queried address up to the end of the region. For free regions
+    // there is no usable AllocationBase (it is 0) and the region start may not be allocation-granularity aligned.
+    // A candidate block is only tried when it is aligned and fits entirely inside the free region.
 
     // Search backwards from the desired_address.
-    for (auto p = desired_address; p > search_start && in_range(p, desired_addresses, max_distance);
-        p = align_down(mbi.address - 1, si.allocation_granularity)) {
+    for (auto p = desired_address; p > search_start && in_range(p, desired_addresses, max_distance);) {
         auto result = vm_query(p);
 
         if (!result) {
             break;
         }
 
-        mbi = result.value();
+        const auto& mbi = result.value();
 
         if (!mbi.is_free) {
+            // Continue below the allocation that contains p.
+            if (mbi.address == nullptr) {
+                break;
+            }
+
+            p = align_down(mbi.address - 1, si.allocation_granularity);
             continue;
         }
 
-        if (auto allocation_address = attempt_allocation(p); allocation_address != nullptr) {
-            return allocation_address;
+        if (mbi.size >= size) {
+            if (auto allocation_address = attempt_allocation(p); allocation_address != nullptr) {
+                return allocation_address;
+            }
         }
+
+        // The region start of a free region is unknown, so step down one granule at a time.
+        p -= si.allocation_granularity;
     }
 
     // Search forwards from the desired_address.
-    for (auto p = desired_address; p < search_end && in_range(p, desired_addresses, max_distance); p += mbi.size) {
+    for (auto p = desired_address; p < search_end && in_range(p, desired_addresses, max_distance);) {
         auto result = vm_query(p);
 
         if (!result) {
             break;
         }
 
-        mbi = result.value();
+        const auto& mbi = result.value();
+        auto* region_end = p + mbi.size;
 
-        if (!mbi.is_free) {
-            continue;
+        if (mbi.is_free) {
+            // The region may start at an unaligned address, so use the first aligned block inside it.
+            auto* candidate = align_up(p, si.allocation_granularity);
+
+            if (candidate < region_end && static_cast<size_t>(region_end - candidate) >= size) {
+                if (auto allocation_address = attempt_allocation(candidate); allocation_address != nullptr) {
+                    return allocation_address;
+                }
+            }
         }
 
-        if (auto allocation_address = attempt_allocation(p); allocation_address != nullptr) {
-            return allocation_address;
+        if (region_end <= p) {
+            break;
         }
+
+        p = region_end;
     }
 
     return std::unexpected{Error::NO_MEMORY_IN_RANGE};
