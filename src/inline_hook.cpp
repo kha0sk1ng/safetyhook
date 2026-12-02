@@ -228,9 +228,27 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
     return {};
 }
 
+// True for the short branches that have no 0F-prefixed near form: loopne, loope, loop and jrcxz/jecxz.
+static bool is_short_loop_or_jcxz(const ZydisDecodedInstruction& ix) {
+    return ix.opcode_map == ZYDIS_OPCODE_MAP_DEFAULT && ix.opcode >= 0xE0 && ix.opcode <= 0xE3;
+}
+
+static bool is_short_jcc(const ZydisDecodedInstruction& ix) {
+    return ix.opcode_map == ZYDIS_OPCODE_MAP_DEFAULT && ix.opcode >= 0x70 && ix.opcode <= 0x7F;
+}
+
 std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<Allocator>& allocator) {
     m_original_bytes.clear();
-    m_trampoline_size = sizeof(TrampolineEpilogueE9);
+
+    // Where each stolen instruction starts in the original code and in the trampoline. Relocated instructions can be
+    // longer than the originals, so a branch into the stolen range has to be translated through this table.
+    struct StolenInstruction {
+        ptrdiff_t original_offset;
+        ptrdiff_t trampoline_offset;
+    };
+
+    std::vector<StolenInstruction> stolen{};
+    ptrdiff_t relocated_size = 0;
 
     std::vector<uint8_t*> desired_addresses{m_target};
     ZydisDecodedInstruction ix{};
@@ -240,9 +258,10 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
             return std::unexpected{Error::failed_to_decode_instruction(ip)};
         }
 
-        m_trampoline_size += ix.length;
+        stolen.push_back({ip - m_target, relocated_size});
         m_original_bytes.insert(m_original_bytes.end(), ip, ip + ix.length);
 
+        ptrdiff_t relocated_length = ix.length;
         const auto is_relative = (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0;
 
         if (is_relative) {
@@ -255,16 +274,27 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
             } else if (ix.meta.category == ZYDIS_CATEGORY_COND_BR && ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT) {
                 const auto target_address = ip + ix.length + static_cast<int32_t>(ix.raw.imm[0].value.s);
                 desired_addresses.emplace_back(target_address);
-                m_trampoline_size += 4; // near conditional branches are 4 bytes larger.
+
+                if (is_short_jcc(ix)) {
+                    relocated_length = 6; // jcc rel32 (0F 8x).
+                } else if (is_short_loop_or_jcxz(ix) && ix.length == 2) {
+                    relocated_length = 9; // op +2; jmp +5; jmp rel32.
+                } else {
+                    return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
+                }
             } else if (ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR && ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT) {
                 const auto target_address = ip + ix.length + static_cast<int32_t>(ix.raw.imm[0].value.s);
                 desired_addresses.emplace_back(target_address);
-                m_trampoline_size += 3; // near unconditional branches are 3 bytes larger.
+                relocated_length = 5; // jmp rel32.
             } else {
                 return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
             }
         }
+
+        relocated_size += relocated_length;
     }
+
+    m_trampoline_size = relocated_size + sizeof(TrampolineEpilogueE9);
 
     auto trampoline_allocation = allocator->allocate_near(desired_addresses, m_trampoline_size);
 
@@ -274,10 +304,40 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 
     m_trampoline = std::move(*trampoline_allocation);
 
-    for (auto ip = m_target, tramp_ip = m_trampoline.data(); ip < m_target + m_original_bytes.size(); ip += ix.length) {
+    const auto stolen_size = static_cast<ptrdiff_t>(m_original_bytes.size());
+
+    // Returns the address a relocated branch must use for a target in the original code. Targets inside the stolen
+    // range live in the trampoline now; a target in the middle of a stolen instruction cannot be translated.
+    const auto translate_target = [&](uint8_t* target_address, uint8_t*& translated) {
+        const auto offset = target_address - m_target;
+
+        if (offset < 0 || offset >= stolen_size) {
+            translated = target_address;
+            return true;
+        }
+
+        for (const auto& entry : stolen) {
+            if (entry.original_offset == offset) {
+                translated = m_trampoline.data() + entry.trampoline_offset;
+                return true;
+            }
+        }
+
+        return false;
+    };
+
+    const auto fits_disp32 = [](ptrdiff_t disp) {
+        return static_cast<int64_t>(disp) >= INT32_MIN && static_cast<int64_t>(disp) <= INT32_MAX;
+    };
+
+    const auto fail = [&](Error error) {
+        m_trampoline.free();
+        return std::unexpected{error};
+    };
+
+    for (auto ip = m_target, tramp_ip = m_trampoline.data(); ip < m_target + stolen_size; ip += ix.length) {
         if (!decode(&ix, ip)) {
-            m_trampoline.free();
-            return std::unexpected{Error::failed_to_decode_instruction(ip)};
+            return fail(Error::failed_to_decode_instruction(ip));
         }
 
         const auto is_relative = (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0;
@@ -291,37 +351,79 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 #endif
 
         if (is_relative && ix.raw.disp.size == 32) {
+            // RIP-relative operand: keep addressing the same absolute address from the trampoline.
             std::copy_n(ip, ix.length, tramp_ip);
             const auto target_address = ip + ix.length + ix.raw.disp.value;
             const auto new_disp = target_address - (tramp_ip + ix.length);
+
+            if (!fits_disp32(new_disp)) {
+                return fail(Error::ip_relative_instruction_out_of_range(ip));
+            }
+
             store(tramp_ip + ix.raw.disp.offset, static_cast<int32_t>(new_disp));
             tramp_ip += ix.length;
         } else if (is_relative && ix.raw.imm[0].size == 32) {
             std::copy_n(ip, ix.length, tramp_ip);
-            const auto target_address = ip + ix.length + ix.raw.imm[0].value.s;
+            uint8_t* target_address = ip + ix.length + ix.raw.imm[0].value.s;
+
+            if (ix.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE && !translate_target(target_address, target_address)) {
+                return fail(Error::unsupported_instruction_in_trampoline(ip));
+            }
+
             const auto new_disp = target_address - (tramp_ip + ix.length);
+
+            if (!fits_disp32(new_disp)) {
+                return fail(Error::ip_relative_instruction_out_of_range(ip));
+            }
+
             store(tramp_ip + ix.raw.imm[0].offset, static_cast<int32_t>(new_disp));
             tramp_ip += ix.length;
         } else if (ix.meta.category == ZYDIS_CATEGORY_COND_BR && ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT) {
-            const auto target_address = ip + ix.length + ix.raw.imm[0].value.s;
-            auto new_disp = target_address - (tramp_ip + 6);
+            uint8_t* target_address = ip + ix.length + ix.raw.imm[0].value.s;
 
-            // Handle the case where the target is now in the trampoline.
-            if (target_address >= m_target && target_address < m_target + m_original_bytes.size()) {
-                new_disp = static_cast<ptrdiff_t>(ix.raw.imm[0].value.s);
+            if (!translate_target(target_address, target_address)) {
+                return fail(Error::unsupported_instruction_in_trampoline(ip));
             }
 
-            *tramp_ip = 0x0F;
-            *(tramp_ip + 1) = 0x10 + ix.opcode;
-            store(tramp_ip + 2, static_cast<int32_t>(new_disp));
-            tramp_ip += 6;
-        } else if (ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR && ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT) {
-            const auto target_address = ip + ix.length + ix.raw.imm[0].value.s;
-            auto new_disp = target_address - (tramp_ip + 5);
+            if (is_short_loop_or_jcxz(ix)) {
+                // loop/jrcxz only exist as rel8: keep the instruction but make it hop over a short jump to a near jump.
+                //   <op> +2 ; jmp +5 ; jmp rel32
+                const auto new_disp = target_address - (tramp_ip + 9);
 
-            // Handle the case where the target is now in the trampoline.
-            if (target_address >= m_target && target_address < m_target + m_original_bytes.size()) {
-                new_disp = static_cast<ptrdiff_t>(ix.raw.imm[0].value.s);
+                if (!fits_disp32(new_disp)) {
+                    return fail(Error::ip_relative_instruction_out_of_range(ip));
+                }
+
+                tramp_ip[0] = ix.opcode;
+                tramp_ip[1] = 0x02;
+                tramp_ip[2] = 0xEB;
+                tramp_ip[3] = 0x05;
+                tramp_ip[4] = 0xE9;
+                store(tramp_ip + 5, static_cast<int32_t>(new_disp));
+                tramp_ip += 9;
+            } else {
+                const auto new_disp = target_address - (tramp_ip + 6);
+
+                if (!fits_disp32(new_disp)) {
+                    return fail(Error::ip_relative_instruction_out_of_range(ip));
+                }
+
+                *tramp_ip = 0x0F;
+                *(tramp_ip + 1) = 0x10 + ix.opcode;
+                store(tramp_ip + 2, static_cast<int32_t>(new_disp));
+                tramp_ip += 6;
+            }
+        } else if (ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR && ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT) {
+            uint8_t* target_address = ip + ix.length + ix.raw.imm[0].value.s;
+
+            if (!translate_target(target_address, target_address)) {
+                return fail(Error::unsupported_instruction_in_trampoline(ip));
+            }
+
+            const auto new_disp = target_address - (tramp_ip + 5);
+
+            if (!fits_disp32(new_disp)) {
+                return fail(Error::ip_relative_instruction_out_of_range(ip));
             }
 
             *tramp_ip = 0xE9;
