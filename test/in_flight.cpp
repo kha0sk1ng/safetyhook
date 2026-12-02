@@ -60,3 +60,11 @@ TEST(InFlight, WaitIdleReturnsOnceAnotherThreadLeaves) {
     EXPECT_TRUE(in_flight.wait_idle(5000ms));
     worker.join();
 }
+
+TEST(InFlight, WaitIdleHandlesMaxAndNegativeTimeout) {
+    safetyhook::InFlight in_flight;
+    EXPECT_TRUE(in_flight.wait_idle(std::chrono::milliseconds::max()));
+
+    auto guard = in_flight.enter();
+    EXPECT_FALSE(in_flight.wait_idle(std::chrono::milliseconds{-1}));
+}

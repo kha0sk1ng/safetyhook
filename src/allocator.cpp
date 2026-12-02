@@ -2,9 +2,8 @@
 #include <functional>
 #include <limits>
 
+#include "safetyhook/common.hpp"
 #include "safetyhook/os.hpp"
-#include "safetyhook/utility.hpp"
-
 #include "safetyhook/utility.hpp"
 
 #include "safetyhook/allocator.hpp"
@@ -221,8 +220,8 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
     search_start = std::max(search_start, si.min_address);
     search_end = std::min(search_end, si.max_address);
     desired_address = align_up(desired_address, si.allocation_granularity);
-    // vm_query reports the region size counted from the queried address up to the end of the region. For free regions
-    // there is no usable AllocationBase (it is 0) and the region start may not be allocation-granularity aligned.
+    // On Windows, vm_query reports RegionSize from align_down(p, page_size) to the end of the region, with
+    // AllocationBase == 0 for free regions. On Linux, vm_query reports the full region starting at mbi.address.
     // A candidate block is only tried when it is aligned and fits entirely inside the free region.
 
     // Search backwards from the desired_address.
@@ -245,17 +244,32 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
             continue;
         }
 
-        if (mbi.size >= size) {
+        const auto p_addr = reinterpret_cast<uintptr_t>(p);
+#if SAFETYHOOK_OS_WINDOWS
+        // p is granule-aligned (and thus page-aligned), so mbi.size is already measured from p.
+        const auto remaining = mbi.size;
+#else
+        const auto base = reinterpret_cast<uintptr_t>(mbi.address);
+        const auto remaining = (p_addr >= base && mbi.size > p_addr - base) ? (mbi.size - (p_addr - base)) : 0;
+#endif
+
+        if (remaining >= size) {
             if (auto allocation_address = attempt_allocation(p); allocation_address != nullptr) {
                 return allocation_address;
             }
         }
 
-        // The region start of a free region is unknown, so step down one granule at a time.
-        p -= si.allocation_granularity;
+        if (p_addr < si.allocation_granularity) {
+            break;
+        }
+
+        // The region start of a free region is unknown on Windows, so step down one granule at a time.
+        p = reinterpret_cast<uint8_t*>(p_addr - si.allocation_granularity);
     }
 
     // Search forwards from the desired_address.
+    const auto search_end_addr = reinterpret_cast<uintptr_t>(search_end);
+
     for (auto p = desired_address; p < search_end && in_range(p, desired_addresses, max_distance);) {
         auto result = vm_query(p);
 
@@ -264,24 +278,41 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
         }
 
         const auto& mbi = result.value();
-        auto* region_end = p + mbi.size;
+        const auto p_addr = reinterpret_cast<uintptr_t>(p);
+#if SAFETYHOOK_OS_WINDOWS
+        const auto base = reinterpret_cast<uintptr_t>(align_down(p, si.page_size));
+#else
+        const auto base = reinterpret_cast<uintptr_t>(mbi.address);
+#endif
+
+        if (mbi.size == 0 || mbi.size > std::numeric_limits<uintptr_t>::max() - base) {
+            break;
+        }
+
+        const auto region_end_addr = base + mbi.size;
+
+        if (region_end_addr <= p_addr) {
+            break;
+        }
 
         if (mbi.is_free) {
             // The region may start at an unaligned address, so use the first aligned block inside it.
-            auto* candidate = align_up(p, si.allocation_granularity);
+            const auto candidate_addr = align_up(p_addr, si.allocation_granularity);
 
-            if (candidate < region_end && static_cast<size_t>(region_end - candidate) >= size) {
-                if (auto allocation_address = attempt_allocation(candidate); allocation_address != nullptr) {
+            if (candidate_addr >= p_addr && candidate_addr < region_end_addr &&
+                region_end_addr - candidate_addr >= size) {
+                if (auto allocation_address = attempt_allocation(reinterpret_cast<uint8_t*>(candidate_addr));
+                    allocation_address != nullptr) {
                     return allocation_address;
                 }
             }
         }
 
-        if (region_end <= p) {
+        if (region_end_addr >= search_end_addr) {
             break;
         }
 
-        p = region_end;
+        p = reinterpret_cast<uint8_t*>(region_end_addr);
     }
 
     return std::unexpected{Error::NO_MEMORY_IN_RANGE};

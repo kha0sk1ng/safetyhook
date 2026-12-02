@@ -57,6 +57,23 @@ DWORD WINAPI write_probe_thread(LPVOID param) {
     return 0;
 }
 
+SAFETYHOOK_NOINLINE void call_code(void (*fn)()) {
+    fn();
+}
+
+DWORD WINAPI exec_probe_thread(LPVOID param) {
+    auto* probe = static_cast<WriteProbe*>(param);
+
+    __try {
+        call_code(reinterpret_cast<void (*)()>(const_cast<uint8_t*>(probe->address)));
+    } __except (
+        GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        probe->reached_seh = true;
+    }
+
+    return 0;
+}
+
 } // namespace
 
 TEST(TrapThreads, WriteFaultOnFormerTrapPageReachesSeh) {
@@ -68,6 +85,29 @@ TEST(TrapThreads, WriteFaultOnFormerTrapPageReachesSeh) {
     // by the trap handler. A stale trap makes the faulting thread spin forever.
     WriteProbe probe{pages.from, false};
     auto* thread = CreateThread(nullptr, 0, write_probe_thread, &probe, 0, nullptr);
+    ASSERT_NE(thread, nullptr);
+
+    auto wait = WaitForSingleObject(thread, 2000);
+
+    if (wait == WAIT_TIMEOUT) {
+        TerminateThread(thread, 1);
+    }
+
+    CloseHandle(thread);
+
+    EXPECT_EQ(wait, WAIT_OBJECT_0);
+    EXPECT_TRUE(probe.reached_seh);
+}
+
+TEST(TrapThreads, ExecuteFaultOnNonExecutableFormerTrapPageReachesSeh) {
+    Pages pages{PAGE_READWRITE, PAGE_READWRITE};
+    pages.from[0] = 0xC3;
+
+    ASSERT_TRUE(safetyhook::trap_threads(pages.from, pages.to, 8, [] {}).has_value());
+
+    // The page is non-executable, so a genuine DEP fault on a former trap page must reach SEH instead of spinning.
+    WriteProbe probe{pages.from, false};
+    auto* thread = CreateThread(nullptr, 0, exec_probe_thread, &probe, 0, nullptr);
     ASSERT_NE(thread, nullptr);
 
     auto wait = WaitForSingleObject(thread, 2000);
@@ -419,4 +459,106 @@ TEST(InlineHookTarget, ReturnFollowedByNopPaddingIsHookable) {
     auto hook = safetyhook::InlineHook::create(page.code, hooked_fn, safetyhook::InlineHook::StartDisabled);
 
     EXPECT_TRUE(hook.has_value());
+}
+
+TEST(InlineHookTarget, CallBeforeRetDoesNotHideFunctionEnd) {
+    CodePage page;
+    // `call rax/eax; ret` (3 bytes) followed by the prologue of an unrelated function: call returns to the ret.
+    poke(page.code, {0xFF, 0xD0, 0xC3, 0x55, 0x48, 0x89, 0xE5, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90});
+
+    auto hook = safetyhook::InlineHook::create(page.code, hooked_fn, safetyhook::InlineHook::StartDisabled);
+
+    ASSERT_FALSE(hook.has_value());
+    EXPECT_EQ(hook.error().type, safetyhook::InlineHook::Error::NOT_ENOUGH_SPACE);
+}
+
+TEST(HookInFlight, InlineResetAfterReturnsFalseAndKeepsTrampolineWhenDisableFails) {
+    CodePage page;
+    auto allocator = safetyhook::Allocator::create();
+    auto hook = safetyhook::InlineHook::create(allocator, page.code, hooked_fn);
+    allocator.reset();
+    ASSERT_TRUE(hook.has_value());
+
+    auto* trampoline = hook->trampoline().data();
+    page.decommit();
+
+    safetyhook::InFlight in_flight;
+    EXPECT_FALSE(hook->reset_after(in_flight, std::chrono::milliseconds{20}));
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    ASSERT_NE(VirtualQuery(trampoline, &mbi, sizeof(mbi)), 0u);
+    EXPECT_EQ(mbi.State, static_cast<DWORD>(MEM_COMMIT));
+}
+
+TEST(HookInFlight, MidResetKeepsStubAndTrampolineWhenDisableFails) {
+    CodePage page;
+    auto allocator = safetyhook::Allocator::create();
+    auto probe = allocator->allocate(16);
+    ASSERT_TRUE(probe.has_value());
+    auto* stub_slot = probe->data();
+    probe->free();
+
+    // MidHook allocates its stub first, so it takes `stub_slot`.
+    auto hook = safetyhook::MidHook::create(allocator, page.code, +[](safetyhook::Context&) {});
+    ASSERT_TRUE(hook.has_value());
+
+    page.decommit();
+    hook->reset();
+
+    // If m_stub had been freed back to the freelist on disable() failure, the next allocation would reuse stub_slot.
+    auto next_alloc = allocator->allocate(16);
+    ASSERT_TRUE(next_alloc.has_value());
+    EXPECT_NE(next_alloc->data(), stub_slot);
+    next_alloc->free();
+
+    allocator.reset();
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    ASSERT_NE(VirtualQuery(stub_slot, &mbi, sizeof(mbi)), 0u);
+    EXPECT_EQ(mbi.State, static_cast<DWORD>(MEM_COMMIT));
+}
+
+TEST(HookInFlight, MidResetAfterReturnsFalseAndKeepsMemoryWhenDisableFails) {
+    CodePage page;
+    auto allocator = safetyhook::Allocator::create();
+    auto probe = allocator->allocate(16);
+    ASSERT_TRUE(probe.has_value());
+    auto* allocator_block = probe->data();
+    probe->free();
+
+    auto hook = safetyhook::MidHook::create(allocator, page.code, +[](safetyhook::Context&) {});
+    allocator.reset();
+    ASSERT_TRUE(hook.has_value());
+
+    page.decommit();
+
+    safetyhook::InFlight in_flight;
+    EXPECT_FALSE(hook->reset_after(in_flight, std::chrono::milliseconds{20}));
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    ASSERT_NE(VirtualQuery(allocator_block, &mbi, sizeof(mbi)), 0u);
+    EXPECT_EQ(mbi.State, static_cast<DWORD>(MEM_COMMIT));
+}
+
+TEST(HookInFlight, MidResetAfterKeepsMemoryWhenTimedOut) {
+    CodePage page;
+    auto allocator = safetyhook::Allocator::create();
+    auto probe = allocator->allocate(16);
+    ASSERT_TRUE(probe.has_value());
+    auto* allocator_block = probe->data();
+    probe->free();
+
+    auto hook = safetyhook::MidHook::create(allocator, page.code, +[](safetyhook::Context&) {});
+    allocator.reset();
+    ASSERT_TRUE(hook.has_value());
+
+    safetyhook::InFlight in_flight;
+    auto guard = in_flight.enter();
+
+    EXPECT_FALSE(hook->reset_after(in_flight, std::chrono::milliseconds{20}));
+    EXPECT_EQ(page.code[0], 0xB8);
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    ASSERT_NE(VirtualQuery(allocator_block, &mbi, sizeof(mbi)), 0u);
+    EXPECT_EQ(mbi.State, static_cast<DWORD>(MEM_COMMIT));
 }

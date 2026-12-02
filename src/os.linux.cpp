@@ -188,11 +188,30 @@ SystemInfo system_info() {
 
 std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_len, uint8_t* to, size_t to_len,
     [[maybe_unused]] std::span<const IpMapping> mappings, const std::function<void()>& run_fn) {
-    auto from_protect = vm_protect(from, from_len, VM_ACCESS_RWX).value_or(0);
-    auto to_protect = vm_protect(to, to_len, VM_ACCESS_RWX).value_or(0);
-    run_fn();
-    vm_protect(to, to_len, to_protect);
-    vm_protect(from, from_len, from_protect);
+    auto from_protect = vm_protect(from, from_len, VM_ACCESS_RWX);
+
+    if (!from_protect) {
+        return std::unexpected{from_protect.error()};
+    }
+
+    auto to_protect = vm_protect(to, to_len, VM_ACCESS_RWX);
+
+    if (!to_protect) {
+        [[maybe_unused]] auto restore = vm_protect(from, from_len, *from_protect);
+        return std::unexpected{to_protect.error()};
+    }
+
+    if (run_fn) {
+        run_fn();
+    }
+
+    if (!vm_protect(to, to_len, *to_protect)) {
+        [[maybe_unused]] auto fallback = vm_protect(to, to_len, VM_ACCESS_RWX);
+    }
+
+    if (!vm_protect(from, from_len, *from_protect)) {
+        [[maybe_unused]] auto fallback = vm_protect(from, from_len, VM_ACCESS_RWX);
+    }
 
     return {};
 }

@@ -233,20 +233,17 @@ void InlineHook::reset() {
 
 bool InlineHook::reset_after(InFlight& in_flight, std::chrono::milliseconds timeout) {
     // Restore the target first so no new thread enters, then give the ones already inside time to leave.
-    [[maybe_unused]] auto disable_result = disable();
+    const auto disable_result = disable();
     const auto drained = in_flight.wait_idle(timeout);
+    const bool safe_to_free = disable_result.has_value() && drained;
 
-    if (!drained) {
-        std::scoped_lock lock{m_mutex};
-
-        if (m_trampoline) {
-            [[maybe_unused]] auto* leaked = new Allocation{std::move(m_trampoline)};
-        }
+    if (!safe_to_free) {
+        leak_trampoline();
     }
 
     reset();
 
-    return drained;
+    return safe_to_free;
 }
 
 std::expected<void, InlineHook::Error> InlineHook::setup(
@@ -257,11 +254,9 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
     if (auto e9_result = e9_hook(allocator); !e9_result) {
 #if SAFETYHOOK_ARCH_X86_64
         // The far jump only helps when no trampoline could be placed within +-2GB of the target. Every other failure
-        // (undecodable bytes, too little space, unsupported instruction) would hit the far hook just the same, and
-        // its error would hide the real reason, so the E9 error is what the caller sees.
-        const auto error_type = e9_result.error().type;
-
-        if (error_type != Error::BAD_ALLOCATION && error_type != Error::IP_RELATIVE_INSTRUCTION_OUT_OF_RANGE) {
+        // (undecodable bytes, too little space, IP-relative instruction out of range, unsupported instruction) would
+        // hit the far hook just the same, and its error would hide the real reason, so the E9 error is returned.
+        if (e9_result.error().type != Error::BAD_ALLOCATION) {
             return e9_result;
         }
 
@@ -371,7 +366,9 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
             return std::unexpected{Error::not_enough_space(ip)};
         }
 
-        saw_branch = saw_branch || ix.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE;
+        // Only jumps can skip over an early ret; a call returns to the ret right after it.
+        saw_branch =
+            saw_branch || ix.meta.category == ZYDIS_CATEGORY_COND_BR || ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR;
 
         stolen.push_back({ip - m_target, relocated_size});
         m_original_bytes.insert(m_original_bytes.end(), ip, ip + ix.length);
@@ -567,8 +564,16 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
     auto src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_original);
     auto dst = m_target + m_original_bytes.size();
 
+    const auto jmp_to_orig_disp = dst - (src + sizeof(JmpE9));
+    const auto target_to_tramp_disp =
+        reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination) - (m_target + sizeof(JmpE9));
+
+    if (!fits_disp32(jmp_to_orig_disp) || !fits_disp32(target_to_tramp_disp)) {
+        return fail(Error::bad_allocation(Allocator::Error::NO_MEMORY_IN_RANGE));
+    }
+
     if (auto result = emit_jmp_e9(src, dst); !result) {
-        return std::unexpected{result.error()};
+        return fail(result.error());
     }
 
     // jmp from trampoline to destination.
@@ -579,11 +584,11 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
     auto data = reinterpret_cast<uint8_t*>(&trampoline_epilogue->destination_address);
 
     if (auto result = emit_jmp_ff(src, dst, data); !result) {
-        return std::unexpected{result.error()};
+        return fail(result.error());
     }
 #elif SAFETYHOOK_ARCH_X86_32
     if (auto result = emit_jmp_e9(src, dst); !result) {
-        return std::unexpected{result.error()};
+        return fail(result.error());
     }
 #endif
 
@@ -609,7 +614,9 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
             return std::unexpected{Error::not_enough_space(ip)};
         }
 
-        saw_branch = saw_branch || ix.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE;
+        // Only jumps can skip over an early ret; a call returns to the ret right after it.
+        saw_branch =
+            saw_branch || ix.meta.category == ZYDIS_CATEGORY_COND_BR || ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR;
 
         // We can't support any instruction that is IP relative here because
         // ff_hook should only be called if e9_hook failed indicating that
@@ -654,11 +661,34 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
 }
 #endif
 
+static bool is_readable_range(uint8_t* address, size_t size) {
+    if (address == nullptr || size == 0) {
+        return false;
+    }
+
+    const auto start = vm_query(address);
+
+    if (!start || start->is_free || !start->access.read) {
+        return false;
+    }
+
+    const auto end = vm_query(address + size - 1);
+
+    return end && !end->is_free && end->access.read;
+}
+
 std::expected<void, InlineHook::Error> InlineHook::enable() {
     std::scoped_lock lock{m_mutex};
 
     if (m_enabled) {
         return {};
+    }
+
+    // Pre-check before unprotecting and installing a trap so an already-modified target does not redirect running
+    // threads into a stale trampoline. Re-checked inside run_fn to cover concurrent modifications.
+    if (is_readable_range(m_target, m_original_bytes.size()) &&
+        !std::equal(m_original_bytes.begin(), m_original_bytes.end(), m_target)) {
+        return std::unexpected{Error::target_modified(m_target)};
     }
 
     std::optional<Error> error;
@@ -719,6 +749,13 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
         return {};
     }
 
+    // Pre-check before trapping the trampoline so an overwritten target does not redirect trampoline threads back into
+    // another hooker's patch. Re-checked inside run_fn to cover concurrent modifications.
+    if (is_readable_range(m_target, m_patch_bytes.size()) &&
+        !std::equal(m_patch_bytes.begin(), m_patch_bytes.end(), m_target)) {
+        return std::unexpected{Error::target_modified(m_target)};
+    }
+
     bool target_modified = false;
 
     // A thread stopped inside the trampoline goes back to the matching instruction of the original code.
@@ -767,11 +804,20 @@ void InlineHook::destroy() {
     if (!disable_result) {
         // The target still jumps into the trampoline. Freeing it would crash the next caller, so the trampoline
         // (and its allocator) is leaked on purpose.
-        [[maybe_unused]] auto* leaked = new Allocation{std::move(m_trampoline)};
-        m_enabled = false;
+        leak_trampoline();
         return;
     }
 
     m_trampoline.free();
+}
+
+void InlineHook::leak_trampoline() {
+    std::scoped_lock lock{m_mutex};
+
+    if (m_trampoline) {
+        [[maybe_unused]] auto* leaked = new Allocation{std::move(m_trampoline)};
+    }
+
+    m_enabled = false;
 }
 } // namespace safetyhook

@@ -1,3 +1,4 @@
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -177,8 +178,10 @@ class TrapManager final {
 public:
     static std::mutex mutex;
     static std::unique_ptr<TrapManager> instance;
-    // Set during static destruction; trap_threads then runs without a trap instead of recreating the VEH.
+    // Set during static destruction under mutex; trap_threads then runs without a trap instead of recreating the VEH.
     static bool is_destructed;
+    // Counts threads currently inside trap_handler so shutdown() can wait for them before module unload.
+    static std::atomic<size_t> active_handlers;
 
     TrapManager() { m_trap_veh = AddVectoredExceptionHandler(1, trap_handler); }
     ~TrapManager() {
@@ -190,9 +193,9 @@ public:
     TrapManager(const TrapManager&) = delete;
     TrapManager& operator=(const TrapManager&) = delete;
 
-    TrapInfo* find_trap(uint8_t* address, bool exec_fault) {
-        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address, exec_fault](auto& trap) {
-            return (!trap.second.closed || exec_fault) && address >= trap.second.from &&
+    TrapInfo* find_trap(uint8_t* address, bool closed) {
+        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address, closed](auto& trap) {
+            return trap.second.closed == closed && address >= trap.second.from &&
                    address < trap.second.from + trap.second.from_len;
         });
 
@@ -203,9 +206,9 @@ public:
         return &search->second;
     }
 
-    TrapInfo* find_trap_page(uint8_t* address, bool exec_fault) {
-        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address, exec_fault](auto& trap) {
-            return (!trap.second.closed || exec_fault) && address >= trap.second.from_page_start &&
+    TrapInfo* find_trap_page(uint8_t* address, bool closed) {
+        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address, closed](auto& trap) {
+            return trap.second.closed == closed && address >= trap.second.from_page_start &&
                    address < trap.second.from_page_end;
         });
 
@@ -213,8 +216,8 @@ public:
             return &search->second;
         }
 
-        search = std::find_if(m_traps.begin(), m_traps.end(), [address, exec_fault](auto& trap) {
-            return (!trap.second.closed || exec_fault) && address >= trap.second.to_page_start &&
+        search = std::find_if(m_traps.begin(), m_traps.end(), [address, closed](auto& trap) {
+            return trap.second.closed == closed && address >= trap.second.to_page_start &&
                    address < trap.second.to_page_end;
         });
 
@@ -225,48 +228,88 @@ public:
         return nullptr;
     }
 
-    void add_trap(uint8_t* from, size_t from_len, uint8_t* to, size_t to_len, std::span<const IpMapping> mappings) {
+    void add_trap(uint8_t* from, size_t from_len, uint8_t* to, size_t to_len, size_t page_size,
+        std::span<const IpMapping> mappings) {
         TrapInfo info{};
-        info.from_page_start = align_down(from, 0x1000);
-        info.from_page_end = align_up(from + from_len, 0x1000);
+        info.from_page_start = align_down(from, page_size);
+        info.from_page_end = align_up(from + from_len, page_size);
         info.from = from;
-        info.to_page_start = align_down(to, 0x1000);
-        info.to_page_end = align_up(to + to_len, 0x1000);
+        info.to_page_start = align_down(to, page_size);
+        info.to_page_end = align_up(to + to_len, page_size);
         info.to = to;
         info.from_len = from_len;
         info.to_len = to_len;
         info.mappings.assign(mappings.begin(), mappings.end());
 
-        // Windows are serialized, so every other trap is closed. The newest window owns its pages: an older closed trap
-        // on the same pages could redirect a thread the wrong way.
+        // Windows are serialized, so every other trap is closed. Drop older closed traps whose patched or trampoline
+        // byte ranges overlap the new one (e.g. disable reversing enable, or a reused allocator slot), while keeping
+        // unrelated hooks that merely share a 4 KiB page.
         std::erase_if(m_traps, [&info](const auto& entry) {
             const auto& other = entry.second;
             const auto overlaps = [](const uint8_t* a_start, const uint8_t* a_end, const uint8_t* b_start,
                                       const uint8_t* b_end) { return a_start < b_end && b_start < a_end; };
 
-            return overlaps(info.from_page_start, info.from_page_end, other.from_page_start, other.from_page_end) ||
-                   overlaps(info.from_page_start, info.from_page_end, other.to_page_start, other.to_page_end) ||
-                   overlaps(info.to_page_start, info.to_page_end, other.from_page_start, other.from_page_end) ||
-                   overlaps(info.to_page_start, info.to_page_end, other.to_page_start, other.to_page_end);
+            return overlaps(info.from, info.from + info.from_len, other.from, other.from + other.from_len) ||
+                   overlaps(info.from, info.from + info.from_len, other.to, other.to + other.to_len) ||
+                   overlaps(info.to, info.to + info.to_len, other.from, other.from + other.from_len) ||
+                   overlaps(info.to, info.to + info.to_len, other.to, other.to + other.to_len);
         });
 
         m_traps.insert_or_assign(from, std::move(info));
     }
 
-    void close_trap(uint8_t* from) {
+    void close_trap(uint8_t* from, bool clear_mappings = false) {
         if (auto it = m_traps.find(from); it != m_traps.end()) {
             it->second.closed = true;
+
+            if (clear_mappings) {
+                it->second.mappings.clear();
+                it->second.to_page_start = nullptr;
+                it->second.to_page_end = nullptr;
+            }
         }
     }
+
+    void remove_trap(uint8_t* from) { m_traps.erase(from); }
 
 private:
     std::map<uint8_t*, TrapInfo> m_traps;
     PVOID m_trap_veh{};
 
+    static bool is_page_executable_now(uint8_t* address) {
+        MEMORY_BASIC_INFORMATION mbi{};
+
+        if (VirtualQuery(address, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+            return false;
+        }
+
+        constexpr DWORD exec_mask = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        return (mbi.Protect & exec_mask) != 0 && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+    }
+
+    static void apply_mappings(PCONTEXT ctx, const TrapInfo& trap) {
+#if SAFETYHOOK_ARCH_X86_64
+        const auto initial_ip = ctx->Rip;
+#elif SAFETYHOOK_ARCH_X86_32
+        const auto initial_ip = ctx->Eip;
+#endif
+        for (const auto& mapping : trap.mappings) {
+            if (initial_ip == reinterpret_cast<uintptr_t>(trap.from + mapping.from_offset)) {
+                fix_ip(ctx, trap.from + mapping.from_offset, trap.to + mapping.to_offset);
+                break;
+            }
+        }
+    }
+
     static LONG CALLBACK trap_handler(PEXCEPTION_POINTERS exp) {
+        struct ActiveGuard {
+            ActiveGuard() { active_handlers.fetch_add(1, std::memory_order_acq_rel); }
+            ~ActiveGuard() { active_handlers.fetch_sub(1, std::memory_order_release); }
+        } active_guard;
+
         auto exception_code = exp->ExceptionRecord->ExceptionCode;
 
-        if (exception_code != EXCEPTION_ACCESS_VIOLATION) {
+        if (exception_code != EXCEPTION_ACCESS_VIOLATION || exp->ExceptionRecord->NumberParameters < 2) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
@@ -281,36 +324,53 @@ private:
         constexpr ULONG_PTR execute_fault = 8;
         const bool exec_fault = exp->ExceptionRecord->ExceptionInformation[0] == execute_fault;
         auto* faulting_address = reinterpret_cast<uint8_t*>(exp->ExceptionRecord->ExceptionInformation[1]);
-        auto* trap = instance->find_trap(faulting_address, exec_fault);
 
-        if (trap == nullptr) {
-            if (instance->find_trap_page(faulting_address, exec_fault) != nullptr) {
-                return EXCEPTION_CONTINUE_EXECUTION;
-            } else {
-                return EXCEPTION_CONTINUE_SEARCH;
+        // Check active (open) traps first so an open window on a shared page takes precedence over closed traps.
+        if (auto* trap = instance->find_trap(faulting_address, false); trap != nullptr) {
+            apply_mappings(exp->ContextRecord, *trap);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        if (instance->find_trap_page(faulting_address, false) != nullptr) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        // Closed traps only handle late execute faults whose page is already executable again. If the page is currently
+        // non-executable (e.g. freed and reused as data), let the genuine DEP fault reach normal exception handlers.
+        if (!exec_fault || !is_page_executable_now(faulting_address)) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        if (auto* trap = instance->find_trap(faulting_address, true); trap != nullptr) {
+            if (!trap->mappings.empty() && is_page_executable_now(trap->to)) {
+                apply_mappings(exp->ContextRecord, *trap);
             }
+
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
 
-        auto* ctx = exp->ContextRecord;
-
-        for (const auto& mapping : trap->mappings) {
-            fix_ip(ctx, trap->from + mapping.from_offset, trap->to + mapping.to_offset);
+        if (instance->find_trap_page(faulting_address, true) != nullptr) {
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
 
-        return EXCEPTION_CONTINUE_EXECUTION;
+        return EXCEPTION_CONTINUE_SEARCH;
     }
 };
 
 std::mutex TrapManager::mutex;
 std::unique_ptr<TrapManager> TrapManager::instance;
 bool TrapManager::is_destructed = false;
+std::atomic<size_t> TrapManager::active_handlers{0};
 
 // Defined after TrapManager::instance, so it is destroyed first: from then on trap_threads stops creating traps.
 static struct TrapManagerExitGuard {
     TrapManagerExitGuard() = default;
     TrapManagerExitGuard(const TrapManagerExitGuard&) = delete;
     TrapManagerExitGuard& operator=(const TrapManagerExitGuard&) = delete;
-    ~TrapManagerExitGuard() { TrapManager::is_destructed = true; }
+    ~TrapManagerExitGuard() {
+        std::scoped_lock lock{TrapManager::mutex};
+        TrapManager::is_destructed = true;
+    }
 } trap_manager_exit_guard;
 
 void find_me() {
@@ -367,32 +427,54 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_len, uint8_
     // genuine access violations on those pages forever (the faulting thread spins on EXCEPTION_CONTINUE_EXECUTION).
     bool trapped = false;
 
-    if (!TrapManager::is_destructed) {
+    {
         std::scoped_lock lock{TrapManager::mutex};
 
-        if (TrapManager::instance == nullptr) {
-            TrapManager::instance = std::make_unique<TrapManager>();
-        }
+        if (!TrapManager::is_destructed) {
+            if (TrapManager::instance == nullptr) {
+                TrapManager::instance = std::make_unique<TrapManager>();
+            }
 
-        TrapManager::instance->add_trap(from, from_len, to, to_len, mappings);
-        trapped = true;
+            TrapManager::instance->add_trap(from, from_len, to, to_len, si.page_size, mappings);
+            trapped = true;
+        }
     }
 
-    struct TrapRemover {
+    enum class TrapDisposition {
+        Remove,
+        CloseWithoutMappings,
+        Close,
+    };
+
+    struct TrapGuard {
         uint8_t* from;
         bool active;
-        ~TrapRemover() {
+        TrapDisposition disposition{TrapDisposition::Remove};
+
+        ~TrapGuard() {
             if (!active) {
                 return;
             }
 
             std::scoped_lock lock{TrapManager::mutex};
 
-            if (TrapManager::instance != nullptr) {
-                TrapManager::instance->close_trap(from);
+            if (TrapManager::instance == nullptr) {
+                return;
+            }
+
+            switch (disposition) {
+            case TrapDisposition::Remove:
+                TrapManager::instance->remove_trap(from);
+                break;
+            case TrapDisposition::CloseWithoutMappings:
+                TrapManager::instance->close_trap(from, true);
+                break;
+            case TrapDisposition::Close:
+                TrapManager::instance->close_trap(from, false);
+                break;
             }
         }
-    } trap_remover{from, trapped};
+    } trap_guard{from, trapped};
 
     DWORD from_protect{};
     DWORD to_protect{};
@@ -401,10 +483,15 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_len, uint8_
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
+    // `from` is now unprotected, so even if `to` fails a thread may receive a late execute fault on `from`.
+    trap_guard.disposition = TrapDisposition::CloseWithoutMappings;
+
     if (!VirtualProtect(to, to_len, new_protect, &to_protect)) {
         VirtualProtect(from, from_len, from_protect, &from_protect);
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
+
+    trap_guard.disposition = TrapDisposition::Close;
 
     if (run_fn) {
         run_fn();
@@ -430,11 +517,19 @@ void shutdown() {
     std::unique_ptr<TrapManager> released;
 
     {
+        // Serialize with trap_threads so the VEH is never removed while pages are non-executable.
+        std::scoped_lock vp_lock{virtual_protect_mutex};
         std::scoped_lock lock{TrapManager::mutex};
         released = std::move(TrapManager::instance);
     }
 
-    // The destructor removes the VEH outside the lock; a handler already waiting on the lock sees a null instance.
+    // Remove the VEH outside the locks so a handler already waiting on TrapManager::mutex sees a null instance and
+    // exits without deadlocking, then wait for any in-flight handler calls to finish.
+    released.reset();
+
+    while (TrapManager::active_handlers.load(std::memory_order_acquire) != 0) {
+        SwitchToThread();
+    }
 }
 
 void fix_ip(ThreadContext thread_ctx, uint8_t* old_ip, uint8_t* new_ip) {

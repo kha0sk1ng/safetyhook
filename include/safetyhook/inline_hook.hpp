@@ -423,5 +423,6 @@ private:
 #endif
 
     void destroy();
+    void leak_trampoline();
 };
 } // namespace safetyhook

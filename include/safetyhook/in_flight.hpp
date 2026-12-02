@@ -1,10 +1,14 @@
 #pragma once
 
+#ifndef SAFETYHOOK_USE_CXXMODULES
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <thread>
 #include <utility>
+#else
+import std.compat;
+#endif
 
 namespace safetyhook {
 /// @brief Counts threads that are currently running inside a hook's destination.
@@ -14,8 +18,12 @@ namespace safetyhook {
 /// memory is released. If the wait times out the memory is leaked on purpose: a leak is better than a crash in a thread
 /// that returns into freed code.
 /// @note Header-only, lock-free, no thread-local storage, no allocation.
-/// @note Limit: a thread that already jumped through the (now restored) patch but has not reached `enter()` yet is not
-/// counted. Keep the code before `enter()` as short as possible (ideally nothing).
+/// @note Limits:
+/// - Entry gap: a thread that already jumped through the (now restored) patch but has not reached `enter()` yet is not
+///   counted. Keep the code before `enter()` as short as possible (ideally nothing).
+/// - Exit gap: after `Guard` is destroyed on return from the destination, the thread still runs the destination
+///   epilogue (and for `MidHook`, the stub context-restore epilogue and relocated trampoline instructions). `InFlight`
+///   closes the window spent inside the callback, not those final instructions.
 class InFlight {
 public:
     /// @brief RAII token: the thread counts as inside the hook while the guard is alive.
@@ -67,22 +75,28 @@ public:
     [[nodiscard]] size_t count() const noexcept { return m_count.load(std::memory_order_acquire); }
 
     /// @brief Waits until no guard is alive.
-    /// @param timeout How long to wait at most; zero checks once.
+    /// @param timeout How long to wait at most; zero or negative checks once.
     /// @return true if the counter reached zero, false on timeout.
     /// @note Never call it from inside a guarded destination: it would wait for itself.
     [[nodiscard]] bool wait_idle(std::chrono::milliseconds timeout) const {
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        const auto start = std::chrono::steady_clock::now();
+        int spins = 0;
 
         for (;;) {
             if (count() == 0) {
                 return true;
             }
 
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (timeout.count() <= 0 || std::chrono::steady_clock::now() - start >= timeout) {
                 return false;
             }
 
-            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            if (spins < 16) {
+                ++spins;
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
         }
     }
 

@@ -165,8 +165,8 @@ public:
     MidHook(MidHook&& other) noexcept;
     MidHook& operator=(const MidHook&) = delete;
     MidHook& operator=(MidHook&& other) noexcept;
-    /// @brief Destroys the hook: restores the target first, then frees the stub (see the member order below).
-    ~MidHook() = default;
+    /// @brief Destroys the hook: restores the target first, then frees the stub (or leaks both if unhooking fails).
+    ~MidHook();
 
     /// @brief Reset the hook.
     /// @details This will remove the hook and free the stub.
@@ -217,5 +217,6 @@ private:
 
     std::expected<void, Error> setup(
         const std::shared_ptr<Allocator>& allocator, uint8_t* target, MidHookFn destination);
+    void destroy();
 };
 } // namespace safetyhook
