@@ -20,6 +20,7 @@ push r13
 push r14
 push r15
 pushfq
+cld ; the ABI requires DF=0 when calling the destination; the caller's DF is restored by popfq
 sub rsp, 256
 movdqu [rsp+240], xmm15
 movdqu [rsp+224], xmm14

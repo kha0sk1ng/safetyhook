@@ -27,6 +27,14 @@ union Xmm {
 /// @note rip will point to a trampoline containing the replaced instruction(s).
 /// @note rsp is read-only. Modifying it will have no effect. Use trampoline_rsp to modify rsp if needed but make sure
 /// the top of the stack is the rip you want to resume at.
+/// @note Modifiable: every general-purpose register (except rsp), rflags and xmm0-15 (low 128 bits). They are loaded
+/// back when the callback returns. rflags is restored with popfq, so only user-modifiable flags take effect. DF is
+/// always 0 inside the callback regardless of the saved value.
+/// @note Writing rip redirects where execution resumes (default: the trampoline holding the replaced instructions).
+/// @note trampoline_rsp may only be raised (it is the stack pointer used after the context is popped): the Context
+/// itself lives below it, so lowering it would make the stub pop garbage. Keep the stack 8-byte aligned.
+/// @note The layout is relied upon by the assembly stub (see static_asserts in mid_hook.cpp): do not reorder fields.
+/// @note Not saved: YMM upper halves, ZMM/k registers, MXCSR, x87 state.
 struct Context64 {
     Xmm xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15;
     uintptr_t rflags, r15, r14, r13, r12, r11, r10, r9, r8, rdi, rsi, rdx, rcx, rbx, rax, rbp, rsp, trampoline_rsp, rip;
