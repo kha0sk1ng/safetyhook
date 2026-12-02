@@ -99,21 +99,37 @@ constexpr auto make_jmp_e9(uint8_t* src, uint8_t* dst) {
     return {};
 }
 
-static bool decode(ZydisDecodedInstruction* ix, uint8_t* ip) {
-    ZydisDecoder decoder{};
+static bool init_decoder(ZydisDecoder* decoder) {
     ZyanStatus status;
 
 #if SAFETYHOOK_ARCH_X86_64
-    status = ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    status = ZydisDecoderInit(decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
 #elif SAFETYHOOK_ARCH_X86_32
-    status = ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+    status = ZydisDecoderInit(decoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
 #endif
 
-    if (!ZYAN_SUCCESS(status)) {
+    return ZYAN_SUCCESS(status);
+}
+
+static bool decode(ZydisDecodedInstruction* ix, uint8_t* ip) {
+    ZydisDecoder decoder{};
+
+    if (!init_decoder(&decoder)) {
         return false;
     }
 
     return ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, nullptr, ip, 15, ix));
+}
+
+// Same as above, but also fills `ops` (ZYDIS_MAX_OPERAND_COUNT entries).
+static bool decode(ZydisDecodedInstruction* ix, ZydisDecodedOperand* ops, uint8_t* ip) {
+    ZydisDecoder decoder{};
+
+    if (!init_decoder(&decoder)) {
+        return false;
+    }
+
+    return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, ip, 15, ix, ops));
 }
 
 #if SAFETYHOOK_ARCH_X86_32
@@ -257,12 +273,44 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
     return {};
 }
 
-// True if [ip, end) holds only int3/nop instructions, i.e. the alignment padding compilers put between functions.
+// True if `ix` is `lea r,[r+0]` (any SIB form without an index). GNU as emits this as multi-byte padding in 32-bit
+// code, e.g. lea esi,[esi+eiz*1+0].
+static bool is_self_lea_nop(const ZydisDecodedInstruction& ix, const ZydisDecodedOperand* ops) {
+    if (ix.mnemonic != ZYDIS_MNEMONIC_LEA || ix.operand_count_visible != 2) {
+        return false;
+    }
+
+    const auto& dst = ops[0];
+    const auto& mem = ops[1];
+
+    if (dst.type != ZYDIS_OPERAND_TYPE_REGISTER || mem.type != ZYDIS_OPERAND_TYPE_MEMORY ||
+        mem.mem.index != ZYDIS_REGISTER_NONE || (mem.mem.disp.has_displacement && mem.mem.disp.value != 0)) {
+        return false;
+    }
+
+    // The same register can appear at two widths (lea esi,[rsi+0] in 64-bit mode), so compare the full registers.
+#if SAFETYHOOK_ARCH_X86_64
+    constexpr auto mode = ZYDIS_MACHINE_MODE_LONG_64;
+#elif SAFETYHOOK_ARCH_X86_32
+    constexpr auto mode = ZYDIS_MACHINE_MODE_LEGACY_32;
+#endif
+
+    return ZydisRegisterGetLargestEnclosing(mode, mem.mem.base) ==
+           ZydisRegisterGetLargestEnclosing(mode, dst.reg.value);
+}
+
+// True if [ip, end) holds only int3/nop/self-lea instructions, i.e. the alignment padding compilers put between
+// functions.
 static bool is_padding(uint8_t* ip, const uint8_t* end) {
     ZydisDecodedInstruction ix{};
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
 
     while (ip < end) {
-        if (!decode(&ix, ip) || (ix.mnemonic != ZYDIS_MNEMONIC_INT3 && ix.mnemonic != ZYDIS_MNEMONIC_NOP)) {
+        if (!decode(&ix, ops, ip)) {
+            return false;
+        }
+
+        if (ix.mnemonic != ZYDIS_MNEMONIC_INT3 && ix.mnemonic != ZYDIS_MNEMONIC_NOP && !is_self_lea_nop(ix, ops)) {
             return false;
         }
 

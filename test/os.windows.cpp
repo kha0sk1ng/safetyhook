@@ -342,6 +342,16 @@ TEST(HookInFlight, MidResetAfterReportsTimeoutAndRestoresTarget) {
     EXPECT_TRUE(hook->reset_after(in_flight, std::chrono::milliseconds{20}));
 }
 
+TEST(InlineHookTarget, ReturnFollowedByLeaPaddingIsHookable) {
+    CodePage page;
+    // GNU as pads 32-bit code with self-lea no-ops: lea esi,[esi+eiz*1+0] and lea esi,[esi+0].
+    poke(page.code, {0xC3, 0x8D, 0x74, 0x26, 0x00, 0x8D, 0xB6, 0x00, 0x00, 0x00, 0x00});
+
+    auto hook = safetyhook::InlineHook::create(page.code, hooked_fn, safetyhook::InlineHook::StartDisabled);
+
+    EXPECT_TRUE(hook.has_value());
+}
+
 TEST(InlineHookTarget, ReturnFollowedByNopPaddingIsHookable) {
     CodePage page;
     // gcc/clang pad with multi-byte nops instead of int3.
