@@ -1,0 +1,196 @@
+// Tests for the Windows OS layer (trap_threads, shutdown).
+#include <atomic>
+#include <cstdint>
+
+#define NOMINMAX
+#include <Windows.h>
+
+#include <gtest/gtest.h>
+#include <safetyhook.hpp>
+
+namespace {
+
+struct Pages {
+    uint8_t* from{};
+    uint8_t* to{};
+
+    Pages(DWORD from_protect, DWORD to_protect) {
+        from = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        to = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        DWORD old{};
+        VirtualProtect(from, 0x1000, from_protect, &old);
+        VirtualProtect(to, 0x1000, to_protect, &old);
+    }
+
+    ~Pages() {
+        VirtualFree(from, 0, MEM_RELEASE);
+        VirtualFree(to, 0, MEM_RELEASE);
+    }
+
+    Pages(const Pages&) = delete;
+    Pages& operator=(const Pages&) = delete;
+};
+
+struct WriteProbe {
+    volatile uint8_t* address;
+    std::atomic<bool> reached_seh;
+};
+
+// clang-cl without /EHa only catches SEH exceptions raised inside a call, so the faulting store lives in its own
+// non-inlined function.
+SAFETYHOOK_NOINLINE void write_byte(volatile uint8_t* address) {
+    *address = 1;
+}
+
+DWORD WINAPI write_probe_thread(LPVOID param) {
+    auto* probe = static_cast<WriteProbe*>(param);
+
+    __try {
+        write_byte(probe->address);
+    } __except (
+        GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        probe->reached_seh = true;
+    }
+
+    return 0;
+}
+
+} // namespace
+
+TEST(TrapThreads, WriteFaultOnFormerTrapPageReachesSeh) {
+    Pages pages{PAGE_READONLY, PAGE_READWRITE};
+
+    ASSERT_TRUE(safetyhook::trap_threads(pages.from, pages.to, 8, [] {}).has_value());
+
+    // The trap window is closed, so a genuine write fault on the (read-only again) page must not be swallowed
+    // by the trap handler. A stale trap makes the faulting thread spin forever.
+    WriteProbe probe{pages.from, false};
+    auto* thread = CreateThread(nullptr, 0, write_probe_thread, &probe, 0, nullptr);
+    ASSERT_NE(thread, nullptr);
+
+    auto wait = WaitForSingleObject(thread, 2000);
+
+    if (wait == WAIT_TIMEOUT) {
+        TerminateThread(thread, 1);
+    }
+
+    CloseHandle(thread);
+
+    EXPECT_EQ(wait, WAIT_OBJECT_0);
+    EXPECT_TRUE(probe.reached_seh);
+}
+
+TEST(TrapThreads, FailsWithoutRunningWhenFromIsNotCommitted) {
+    auto* reserved = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE, PAGE_NOACCESS));
+    Pages pages{PAGE_READWRITE, PAGE_READWRITE};
+    bool ran = false;
+
+    auto result = safetyhook::trap_threads(reserved, pages.to, 8, [&ran] { ran = true; });
+
+    VirtualFree(reserved, 0, MEM_RELEASE);
+
+    EXPECT_FALSE(result.has_value());
+    EXPECT_FALSE(ran);
+}
+
+TEST(TrapThreads, FailsWithoutRunningWhenToIsNotCommitted) {
+    auto* reserved = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE, PAGE_NOACCESS));
+    Pages pages{PAGE_READWRITE, PAGE_READWRITE};
+    bool ran = false;
+
+    auto result = safetyhook::trap_threads(pages.from, reserved, 8, [&ran] { ran = true; });
+
+    VirtualFree(reserved, 0, MEM_RELEASE);
+
+    EXPECT_FALSE(result.has_value());
+    EXPECT_FALSE(ran);
+}
+
+TEST(TrapThreads, ShutdownTwiceThenTrapStillWorks) {
+    Pages pages{PAGE_READONLY, PAGE_READWRITE};
+    bool ran = false;
+
+    ASSERT_TRUE(safetyhook::trap_threads(pages.from, pages.to, 8, [] {}).has_value());
+
+    safetyhook::shutdown();
+    safetyhook::shutdown();
+
+    auto result = safetyhook::trap_threads(pages.from, pages.to, 8, [&ran, &pages] {
+        pages.from[0] = 0xCC;
+        ran = true;
+    });
+
+    EXPECT_TRUE(result.has_value());
+    EXPECT_TRUE(ran);
+    EXPECT_EQ(pages.from[0], 0xCC);
+}
+
+namespace {
+
+// mov eax, 42; 9x nop; ret. Long enough for both E9 and FF hooks, first instruction ends on a 5-byte boundary.
+struct CodePage {
+    uint8_t* code{};
+
+    CodePage() {
+        code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        const uint8_t bytes[] = {
+            0xB8, 0x2A, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3};
+        memset(code, 0xCC, 0x1000);
+        memcpy(code, bytes, sizeof(bytes));
+        FlushInstructionCache(GetCurrentProcess(), code, 0x1000);
+    }
+
+    ~CodePage() { VirtualFree(code, 0, MEM_RELEASE); }
+
+    void decommit() const { VirtualFree(code, 0x1000, MEM_DECOMMIT); }
+
+    CodePage(const CodePage&) = delete;
+    CodePage& operator=(const CodePage&) = delete;
+};
+
+int hooked_fn() {
+    return 7;
+}
+
+} // namespace
+
+TEST(InlineHookTrap, EnableReportsErrorWhenTargetCannotBeUnprotected) {
+    CodePage page;
+    auto hook = safetyhook::InlineHook::create(page.code, hooked_fn, safetyhook::InlineHook::StartDisabled);
+    ASSERT_TRUE(hook.has_value());
+
+    page.decommit();
+
+    auto result = hook->enable();
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().type, safetyhook::InlineHook::Error::FAILED_TO_UNPROTECT);
+    EXPECT_FALSE(hook->enabled());
+}
+
+TEST(InlineHookTrap, DisableReportsErrorAndKeepsTrampolineWhenTargetCannotBeRestored) {
+    CodePage page;
+    // A private allocator: once nothing references it, its memory is released, so a freed trampoline is visible.
+    auto allocator = safetyhook::Allocator::create();
+    auto hook = safetyhook::InlineHook::create(allocator, page.code, hooked_fn);
+    allocator.reset();
+    ASSERT_TRUE(hook.has_value());
+    ASSERT_TRUE(hook->enabled());
+
+    auto* trampoline = hook->trampoline().data();
+
+    page.decommit();
+
+    auto result = hook->disable();
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().type, safetyhook::InlineHook::Error::FAILED_TO_UNPROTECT);
+    EXPECT_TRUE(hook->enabled());
+
+    // The target still jumps into the trampoline, so destroying the hook must not free it.
+    hook->reset();
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    ASSERT_NE(VirtualQuery(trampoline, &mbi, sizeof(mbi)), 0u);
+    EXPECT_EQ(mbi.State, static_cast<DWORD>(MEM_COMMIT));
+}

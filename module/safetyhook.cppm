@@ -36,6 +36,7 @@ export {
     using safetyhook::system_info;
     using safetyhook::SystemInfo;
     using safetyhook::ThreadContext;
+    using safetyhook::shutdown;
     using safetyhook::trap_threads;
     using safetyhook::VM_ACCESS_R;
     using safetyhook::VM_ACCESS_RW;

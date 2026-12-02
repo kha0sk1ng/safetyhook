@@ -171,6 +171,7 @@ class TrapManager final {
 public:
     static std::mutex mutex;
     static std::unique_ptr<TrapManager> instance;
+    // Set during static destruction; trap_threads then runs without a trap instead of recreating the VEH.
     static bool is_destructed;
 
     TrapManager() { m_trap_veh = AddVectoredExceptionHandler(1, trap_handler); }
@@ -178,8 +179,10 @@ public:
         if (m_trap_veh != nullptr) {
             RemoveVectoredExceptionHandler(m_trap_veh);
         }
-        is_destructed = true;
     }
+
+    TrapManager(const TrapManager&) = delete;
+    TrapManager& operator=(const TrapManager&) = delete;
 
     TrapInfo* find_trap(uint8_t* address) {
         auto search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
@@ -226,6 +229,8 @@ public:
         m_traps.insert_or_assign(from, std::move(info));
     }
 
+    void remove_trap(uint8_t* from) { m_traps.erase(from); }
+
 private:
     std::map<uint8_t*, TrapInfo> m_traps;
     PVOID m_trap_veh{};
@@ -238,6 +243,12 @@ private:
         }
 
         std::scoped_lock lock{mutex};
+
+        // shutdown() may have released the instance while this handler was waiting for the lock.
+        if (instance == nullptr) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
         auto* faulting_address = reinterpret_cast<uint8_t*>(exp->ExceptionRecord->ExceptionInformation[1]);
         auto* trap = instance->find_trap(faulting_address);
 
@@ -263,22 +274,31 @@ std::mutex TrapManager::mutex;
 std::unique_ptr<TrapManager> TrapManager::instance;
 bool TrapManager::is_destructed = false;
 
+// Defined after TrapManager::instance, so it is destroyed first: from then on trap_threads stops creating traps.
+static struct TrapManagerExitGuard {
+    TrapManagerExitGuard() = default;
+    TrapManagerExitGuard(const TrapManagerExitGuard&) = delete;
+    TrapManagerExitGuard& operator=(const TrapManagerExitGuard&) = delete;
+    ~TrapManagerExitGuard() { TrapManager::is_destructed = true; }
+} trap_manager_exit_guard;
+
 void find_me() {
 }
 
 static std::mutex virtual_protect_mutex;
 
-void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn) {
+std::expected<void, OsError> trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn) {
     MEMORY_BASIC_INFORMATION find_me_mbi{};
     MEMORY_BASIC_INFORMATION from_mbi{};
     MEMORY_BASIC_INFORMATION to_mbi{};
 
-    VirtualQuery(reinterpret_cast<void*>(find_me), &find_me_mbi, sizeof(find_me_mbi));
-    VirtualQuery(from, &from_mbi, sizeof(from_mbi));
-    VirtualQuery(to, &to_mbi, sizeof(to_mbi));
+    if (VirtualQuery(reinterpret_cast<void*>(find_me), &find_me_mbi, sizeof(find_me_mbi)) == 0 ||
+        VirtualQuery(from, &from_mbi, sizeof(from_mbi)) == 0 || VirtualQuery(to, &to_mbi, sizeof(to_mbi)) == 0) {
+        return std::unexpected{OsError::FAILED_TO_QUERY};
+    }
 
-    if (to_mbi.State != MEM_COMMIT) {
-        return;
+    if (from_mbi.State != MEM_COMMIT || to_mbi.State != MEM_COMMIT) {
+        return std::unexpected{OsError::FAILED_TO_QUERY};
     }
 
     auto new_protect = PAGE_READWRITE;
@@ -297,6 +317,13 @@ void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<vo
         new_protect = PAGE_EXECUTE_READWRITE;
     }
 
+    // Make sure we aren't working on a different address in the same memory page on a different thread.
+    std::scoped_lock vp_lock{virtual_protect_mutex};
+
+    // The trap must only live while the pages are unprotected. A stale trap would make the handler swallow
+    // genuine access violations on those pages forever (the faulting thread spins on EXCEPTION_CONTINUE_EXECUTION).
+    bool trapped = false;
+
     if (!TrapManager::is_destructed) {
         std::scoped_lock lock{TrapManager::mutex};
 
@@ -305,23 +332,66 @@ void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<vo
         }
 
         TrapManager::instance->add_trap(from, to, len);
+        trapped = true;
     }
 
-    // Make sure we aren't working on a different address in the same memory page on a different thread.
-    std::scoped_lock vp_lock{virtual_protect_mutex};
+    struct TrapRemover {
+        uint8_t* from;
+        bool active;
+        ~TrapRemover() {
+            if (!active) {
+                return;
+            }
 
-    DWORD from_protect;
-    DWORD to_protect;
+            std::scoped_lock lock{TrapManager::mutex};
 
-    VirtualProtect(from, len, new_protect, &from_protect);
-    VirtualProtect(to, len, new_protect, &to_protect);
+            if (TrapManager::instance != nullptr) {
+                TrapManager::instance->remove_trap(from);
+            }
+        }
+    } trap_remover{from, trapped};
+
+    DWORD from_protect{};
+    DWORD to_protect{};
+
+    if (!VirtualProtect(from, len, new_protect, &from_protect)) {
+        return std::unexpected{OsError::FAILED_TO_PROTECT};
+    }
+
+    if (!VirtualProtect(to, len, new_protect, &to_protect)) {
+        VirtualProtect(from, len, from_protect, &from_protect);
+        return std::unexpected{OsError::FAILED_TO_PROTECT};
+    }
 
     if (run_fn) {
         run_fn();
     }
 
-    VirtualProtect(to, len, to_protect, &to_protect);
-    VirtualProtect(from, len, from_protect, &from_protect);
+    // run_fn has already written the bytes, so the caller's change took effect and is reported as success. If the old
+    // protection cannot be restored, fall back to RWX: new_protect may be PAGE_READWRITE, and leaving code pages
+    // non-executable would crash the next thread that runs them.
+    DWORD unused{};
+
+    if (!VirtualProtect(to, len, to_protect, &unused)) {
+        VirtualProtect(to, len, PAGE_EXECUTE_READWRITE, &unused);
+    }
+
+    if (!VirtualProtect(from, len, from_protect, &unused)) {
+        VirtualProtect(from, len, PAGE_EXECUTE_READWRITE, &unused);
+    }
+
+    return {};
+}
+
+void shutdown() {
+    std::unique_ptr<TrapManager> released;
+
+    {
+        std::scoped_lock lock{TrapManager::mutex};
+        released = std::move(TrapManager::instance);
+    }
+
+    // The destructor removes the VEH outside the lock; a handler already waiting on the lock sees a null instance.
 }
 
 void fix_ip(ThreadContext thread_ctx, uint8_t* old_ip, uint8_t* new_ip) {

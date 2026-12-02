@@ -67,7 +67,18 @@ SystemInfo SAFETYHOOK_API system_info();
 
 using ThreadContext = void*;
 
-void SAFETYHOOK_API trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn);
+/// @brief Makes [from, from + len) and [to, to + len) writable, runs run_fn, then restores the old protection.
+/// @details While run_fn runs, threads that execute inside [from, from + len) are redirected to the same offset
+/// in [to, to + len). The trap only exists for the duration of the call.
+/// @return FAILED_TO_QUERY if either range is not committed memory, FAILED_TO_PROTECT if either range could not be
+/// made writable. run_fn is not called on error.
+[[nodiscard]] std::expected<void, OsError> SAFETYHOOK_API trap_threads(
+    uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn);
+
+/// @brief Releases the process-wide state used by trap_threads (the vectored exception handler).
+/// @details Call it after every hook has been destroyed, e.g. before unloading a module that statically links
+/// SafetyHook. It is safe to call more than once; a later trap_threads call recreates the state.
+void SAFETYHOOK_API shutdown();
 
 /// @brief Will modify the context of a thread's IP to point to a new address if its IP is at the old address.
 /// @param ctx The thread context to modify.

@@ -8,6 +8,10 @@ set(SAFETYHOOK_TEST_SOURCES
     vmt_targets.cpp
 )
 
+if(WIN32)
+    list(APPEND SAFETYHOOK_TEST_SOURCES os.windows.cpp)
+endif()
+
 add_executable(safetyhook-test ${SAFETYHOOK_TEST_SOURCES})
 target_compile_features(safetyhook-test PRIVATE cxx_std_23)
 target_link_libraries(safetyhook-test PRIVATE GTest::gtest safetyhook::safetyhook xbyak::xbyak)

@@ -425,7 +425,7 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
     std::optional<Error> error;
 
     // jmp from original to trampoline.
-    trap_threads(m_target, m_trampoline.data(), m_original_bytes.size(), [this, &error] {
+    auto trap_result = trap_threads(m_target, m_trampoline.data(), m_original_bytes.size(), [this, &error] {
         if (m_type == Type::E9) {
             auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
                 m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
@@ -447,6 +447,10 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
 #endif
     });
 
+    if (!trap_result) {
+        return std::unexpected{Error::failed_to_unprotect(m_target)};
+    }
+
     if (error) {
         return std::unexpected{*error};
     }
@@ -463,8 +467,13 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
         return {};
     }
 
-    trap_threads(m_trampoline.data(), m_target, m_original_bytes.size(),
+    auto trap_result = trap_threads(m_trampoline.data(), m_target, m_original_bytes.size(),
         [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); });
+
+    // The original bytes were not written back: the target still jumps into the trampoline.
+    if (!trap_result) {
+        return std::unexpected{Error::failed_to_unprotect(m_target)};
+    }
 
     m_enabled = false;
 
@@ -472,11 +481,19 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
 }
 
 void InlineHook::destroy() {
-    [[maybe_unused]] auto disable_result = disable();
+    auto disable_result = disable();
 
     std::scoped_lock lock{m_mutex};
 
     if (!m_trampoline) {
+        return;
+    }
+
+    if (!disable_result) {
+        // The target still jumps into the trampoline. Freeing it would crash the next caller, so the trampoline
+        // (and its allocator) is leaked on purpose.
+        [[maybe_unused]] auto* leaked = new Allocation{std::move(m_trampoline)};
+        m_enabled = false;
         return;
     }
 
