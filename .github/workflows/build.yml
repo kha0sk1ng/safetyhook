@@ -6,6 +6,13 @@ on:
     tags:
       - v*
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   formatting:
     name: clang-format
@@ -71,6 +78,18 @@ jobs:
             build_examples: ON
             configure_args: -A x64 -T ClangCL
           - os: windows-2022
+            arch: x64
+            compiler: clang-cl-specter
+            build_type: Debug
+            build_examples: ON
+            configure_args: -A x64 -T ClangCL -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug -Dgtest_force_shared_crt=OFF "-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /Zc:threadSafeInit-"
+          - os: windows-2022
+            arch: x64
+            compiler: clang-cl-specter
+            build_type: Release
+            build_examples: ON
+            configure_args: -A x64 -T ClangCL -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -Dgtest_force_shared_crt=OFF "-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /Zc:threadSafeInit-"
+          - os: windows-2022
             arch: Win32
             compiler: clang-cl
             build_type: Debug
@@ -166,6 +185,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
+
+      - name: Cache CPM packages
+        if: matrix.compiler != 'mingw'
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.cpm-cache
+          key: cpm-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: |
+            cpm-${{ runner.os }}-
 
       - name: Set up MSYS2
         if: matrix.compiler == 'mingw'
@@ -200,6 +228,8 @@ jobs:
 
       - name: Configure
         if: matrix.compiler != 'mingw'
+        env:
+          CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpm-cache
         run: |
           cmake -B build ${{matrix.configure_args}} -DCMAKE_BUILD_TYPE=${{matrix.build_type}} -DSAFETYHOOK_FETCH_ZYDIS=ON -DSAFETYHOOK_BUILD_EXAMPLES=${{matrix.build_examples}} -DSAFETYHOOK_BUILD_TEST=ON -DSAFETYHOOK_AMALGAMATE=ON .
 
@@ -234,11 +264,23 @@ jobs:
   amalgamated-dist:
     runs-on: windows-2022
     needs: build
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.3
 
+      - name: Cache CPM packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.cpm-cache
+          key: cpm-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: |
+            cpm-${{ runner.os }}-
+
       - name: Configure amalgamation
+        env:
+          CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpm-cache
         run: |
           cmake -B build -DSAFETYHOOK_AMALGAMATE=ON -DSAFETYHOOK_FETCH_ZYDIS=ON .
 

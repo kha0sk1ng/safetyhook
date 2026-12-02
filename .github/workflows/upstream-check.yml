@@ -1,0 +1,35 @@
+name: Upstream sync check
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 9 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.0.3
+        with:
+          fetch-depth: 0
+
+      - name: Compare against cursey/safetyhook main
+        run: |
+          git fetch --no-tags https://github.com/cursey/safetyhook.git main:refs/remotes/upstream/main
+          ahead=$(git rev-list --count refs/remotes/upstream/main..HEAD)
+          behind=$(git rev-list --count HEAD..refs/remotes/upstream/main)
+          {
+            echo "### Upstream status (\`cursey/safetyhook@main\`)"
+            echo ""
+            echo "- Ahead of upstream: **$ahead**"
+            echo "- Behind upstream: **$behind**"
+            if [ "$behind" -gt 0 ]; then
+              echo ""
+              echo "#### New upstream commits (up to 20)"
+              git log --oneline -n 20 HEAD..refs/remotes/upstream/main | sed 's/^/- /'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

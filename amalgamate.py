@@ -63,7 +63,7 @@ def merge_headers(
 ) -> List[str]:
     # Locate and load header contents.
     path = find_include_path(header, search_paths)
-    with path.open() as f:
+    with path.open(encoding='utf-8') as f:
         lines = [x.rstrip() for x in f]
 
     if path in covered_headers:
@@ -114,7 +114,7 @@ def merge_sources(*, source_dir: Path, covered_headers: Set[Path]):
         '',
     ]
 
-    for source_file in glob_in_dir('**/*.cpp', source_dir):
+    for source_file in sorted(glob_in_dir('**/*.cpp', source_dir)):
         print(f'Processing source file "{source_file}"')
 
         # Print some comments to show where the code is from.
@@ -127,7 +127,7 @@ def merge_sources(*, source_dir: Path, covered_headers: Set[Path]):
         ]
 
         # Read source file.
-        with (source_dir / source_file).open() as f:
+        with (source_dir / source_file).open(encoding='utf-8') as f:
             lines = [x.rstrip() for x in f]
 
         # Walk source file's lines.
@@ -183,7 +183,7 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     covered_headers = set()
-    with open(output_dir / 'safetyhook.hpp', 'w') as f:
+    with open(output_dir / 'safetyhook.hpp', 'w', encoding='utf-8', newline='\n') as f:
         content = '\n'.join(FILE_HEADER + merge_headers(
             header='safetyhook.hpp',
             search_paths=PUBLIC_INCLUDE_PATHS,
@@ -192,18 +192,18 @@ def main():
         ))
         if polyfill:
             content = do_polyfill(content)
-        f.write(content)
+        f.write(content.rstrip('\n') + '\n')
 
     print(covered_headers)
 
-    with open(output_dir / 'safetyhook.cpp', 'w') as f:
+    with open(output_dir / 'safetyhook.cpp', 'w', encoding='utf-8', newline='\n') as f:
         content = '\n'.join(FILE_HEADER + merge_sources(
             source_dir=SAFETYHOOK_ROOT / 'src',
             covered_headers=covered_headers,
         ))
         if polyfill:
             content = do_polyfill(content)
-        f.write(content)
+        f.write(content.rstrip('\n') + '\n')
 
 
 if __name__ == '__main__':

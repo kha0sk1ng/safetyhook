@@ -9,3 +9,8 @@ docs/latex
 docs/Doxyfile
 amalgamated-dist
 __build
+out/
+CMakeUserPresets.json
+compile_commands.json
+.cache/
+*.user
