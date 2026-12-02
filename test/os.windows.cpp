@@ -352,6 +352,65 @@ TEST(InlineHookTarget, ReturnFollowedByLeaPaddingIsHookable) {
     EXPECT_TRUE(hook.has_value());
 }
 
+namespace {
+
+struct SpinProbe {
+    void (*entry)();
+    std::atomic<bool> crashed;
+    DWORD code;
+    void* address;
+};
+
+LONG record_crash(SpinProbe* probe, EXCEPTION_POINTERS* info) {
+    probe->code = info->ExceptionRecord->ExceptionCode;
+    probe->address = info->ExceptionRecord->ExceptionAddress;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+DWORD WINAPI spin_thread(LPVOID param) {
+    auto* probe = static_cast<SpinProbe*>(param);
+
+    __try {
+        probe->entry();
+    } __except (record_crash(probe, GetExceptionInformation())) {
+        probe->crashed = true;
+    }
+
+    return 0;
+}
+
+} // namespace
+
+// Relocated short jumps grow from 2 to 5 bytes, so a thread stopped on an instruction boundary after the first one
+// must be moved to the matching boundary of the trampoline, not to the same byte offset.
+TEST(InlineHookTarget, ThreadStoppedAfterGrownInstructionIsMovedToTheRelocatedInstruction) {
+    CodePage page;
+    // +0 jmp +0 (to +2); +2 jmp -2 (to itself, the thread spins here); +4 nop.
+    poke(page.code, {0xEB, 0x00, 0xEB, 0xFE, 0x90});
+
+    SpinProbe probe{reinterpret_cast<void (*)()>(page.code), false, 0, nullptr};
+    auto* thread = CreateThread(nullptr, 0, spin_thread, &probe, 0, nullptr);
+    ASSERT_NE(thread, nullptr);
+    Sleep(50);
+
+    auto hook = safetyhook::InlineHook::create(page.code, hooked_fn, safetyhook::InlineHook::StartDisabled);
+    ASSERT_TRUE(hook.has_value());
+
+    ASSERT_TRUE(hook->enable().has_value());
+    Sleep(100);
+    EXPECT_FALSE(probe.crashed) << "thread was moved into the middle of a relocated instruction on enable";
+    EXPECT_EQ(WaitForSingleObject(thread, 0), WAIT_TIMEOUT);
+
+    ASSERT_TRUE(hook->disable().has_value());
+    Sleep(100);
+    EXPECT_FALSE(probe.crashed) << "thread was moved into the middle of the original code on disable";
+    EXPECT_EQ(WaitForSingleObject(thread, 0), WAIT_TIMEOUT);
+
+    TerminateThread(thread, 0);
+    WaitForSingleObject(thread, 1000);
+    CloseHandle(thread);
+}
+
 TEST(InlineHookTarget, ReturnFollowedByNopPaddingIsHookable) {
     CodePage page;
     // gcc/clang pad with multi-byte nops instead of int3.

@@ -35,6 +35,7 @@ export {
 
     // os.hpp
     using safetyhook::fix_ip;
+    using safetyhook::IpMapping;
     using safetyhook::OsError;
     using safetyhook::shutdown;
     using safetyhook::system_info;

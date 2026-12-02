@@ -18,6 +18,7 @@ import std.compat;
 #include "safetyhook/allocator.hpp"
 #include "safetyhook/common.hpp"
 #include "safetyhook/in_flight.hpp"
+#include "safetyhook/os.hpp"
 #include "safetyhook/utility.hpp"
 
 namespace safetyhook {
@@ -381,6 +382,10 @@ private:
     std::vector<uint8_t> m_original_bytes{};
     std::vector<uint8_t> m_patch_bytes{}; // What enable() wrote over the target, used to detect third-party patches.
     uintptr_t m_trampoline_size{};
+    // Instruction boundaries of the stolen bytes: offset in the target -> offset in the trampoline. Relocated
+    // instructions can be longer than the originals, so a stopped thread cannot be moved by plain byte offset.
+    std::vector<IpMapping> m_ip_map{};
+    size_t m_relocated_size{}; // Bytes of the trampoline that replace the stolen bytes.
     std::recursive_mutex m_mutex{};
     bool m_enabled{};
     Type m_type{Type::Unset};

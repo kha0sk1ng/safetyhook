@@ -164,7 +164,13 @@ struct TrapInfo {
     uint8_t* to_page_start;
     uint8_t* to_page_end;
     uint8_t* to;
-    size_t len;
+    size_t from_len;
+    size_t to_len;
+    std::vector<IpMapping> mappings;
+    // The window is over. A thread can still be delivered an execute fault that was raised while the pages were not
+    // executable, so a closed trap keeps redirecting threads, but only for execute faults. Everything else, such as a
+    // genuine write fault on the page, must reach the thread's own handlers.
+    bool closed;
 };
 
 class TrapManager final {
@@ -184,9 +190,10 @@ public:
     TrapManager(const TrapManager&) = delete;
     TrapManager& operator=(const TrapManager&) = delete;
 
-    TrapInfo* find_trap(uint8_t* address) {
-        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.from && address < trap.second.from + trap.second.len;
+    TrapInfo* find_trap(uint8_t* address, bool exec_fault) {
+        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address, exec_fault](auto& trap) {
+            return (!trap.second.closed || exec_fault) && address >= trap.second.from &&
+                   address < trap.second.from + trap.second.from_len;
         });
 
         if (search == m_traps.end()) {
@@ -196,17 +203,19 @@ public:
         return &search->second;
     }
 
-    TrapInfo* find_trap_page(uint8_t* address) {
-        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.from_page_start && address < trap.second.from_page_end;
+    TrapInfo* find_trap_page(uint8_t* address, bool exec_fault) {
+        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address, exec_fault](auto& trap) {
+            return (!trap.second.closed || exec_fault) && address >= trap.second.from_page_start &&
+                   address < trap.second.from_page_end;
         });
 
         if (search != m_traps.end()) {
             return &search->second;
         }
 
-        search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.to_page_start && address < trap.second.to_page_end;
+        search = std::find_if(m_traps.begin(), m_traps.end(), [address, exec_fault](auto& trap) {
+            return (!trap.second.closed || exec_fault) && address >= trap.second.to_page_start &&
+                   address < trap.second.to_page_end;
         });
 
         if (search != m_traps.end()) {
@@ -216,20 +225,39 @@ public:
         return nullptr;
     }
 
-    void add_trap(uint8_t* from, uint8_t* to, size_t len) {
+    void add_trap(uint8_t* from, size_t from_len, uint8_t* to, size_t to_len, std::span<const IpMapping> mappings) {
         TrapInfo info{};
         info.from_page_start = align_down(from, 0x1000);
-        info.from_page_end = align_up(from + len, 0x1000);
+        info.from_page_end = align_up(from + from_len, 0x1000);
         info.from = from;
         info.to_page_start = align_down(to, 0x1000);
-        info.to_page_end = align_up(to + len, 0x1000);
+        info.to_page_end = align_up(to + to_len, 0x1000);
         info.to = to;
-        info.len = len;
+        info.from_len = from_len;
+        info.to_len = to_len;
+        info.mappings.assign(mappings.begin(), mappings.end());
+
+        // Windows are serialized, so every other trap is closed. The newest window owns its pages: an older closed trap
+        // on the same pages could redirect a thread the wrong way.
+        std::erase_if(m_traps, [&info](const auto& entry) {
+            const auto& other = entry.second;
+            const auto overlaps = [](const uint8_t* a_start, const uint8_t* a_end, const uint8_t* b_start,
+                                      const uint8_t* b_end) { return a_start < b_end && b_start < a_end; };
+
+            return overlaps(info.from_page_start, info.from_page_end, other.from_page_start, other.from_page_end) ||
+                   overlaps(info.from_page_start, info.from_page_end, other.to_page_start, other.to_page_end) ||
+                   overlaps(info.to_page_start, info.to_page_end, other.from_page_start, other.from_page_end) ||
+                   overlaps(info.to_page_start, info.to_page_end, other.to_page_start, other.to_page_end);
+        });
 
         m_traps.insert_or_assign(from, std::move(info));
     }
 
-    void remove_trap(uint8_t* from) { m_traps.erase(from); }
+    void close_trap(uint8_t* from) {
+        if (auto it = m_traps.find(from); it != m_traps.end()) {
+            it->second.closed = true;
+        }
+    }
 
 private:
     std::map<uint8_t*, TrapInfo> m_traps;
@@ -249,11 +277,14 @@ private:
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
+        // ExceptionInformation[0]: 0 = read, 1 = write, 8 = execute (DEP).
+        constexpr ULONG_PTR execute_fault = 8;
+        const bool exec_fault = exp->ExceptionRecord->ExceptionInformation[0] == execute_fault;
         auto* faulting_address = reinterpret_cast<uint8_t*>(exp->ExceptionRecord->ExceptionInformation[1]);
-        auto* trap = instance->find_trap(faulting_address);
+        auto* trap = instance->find_trap(faulting_address, exec_fault);
 
         if (trap == nullptr) {
-            if (instance->find_trap_page(faulting_address) != nullptr) {
+            if (instance->find_trap_page(faulting_address, exec_fault) != nullptr) {
                 return EXCEPTION_CONTINUE_EXECUTION;
             } else {
                 return EXCEPTION_CONTINUE_SEARCH;
@@ -262,8 +293,8 @@ private:
 
         auto* ctx = exp->ContextRecord;
 
-        for (size_t i = 0; i < trap->len; i++) {
-            fix_ip(ctx, trap->from + i, trap->to + i);
+        for (const auto& mapping : trap->mappings) {
+            fix_ip(ctx, trap->from + mapping.from_offset, trap->to + mapping.to_offset);
         }
 
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -288,6 +319,18 @@ void find_me() {
 static std::mutex virtual_protect_mutex;
 
 std::expected<void, OsError> trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn) {
+    std::vector<IpMapping> identity{};
+    identity.reserve(len);
+
+    for (size_t i = 0; i < len; i++) {
+        identity.push_back({i, i});
+    }
+
+    return trap_threads(from, len, to, len, identity, run_fn);
+}
+
+std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_len, uint8_t* to, size_t to_len,
+    std::span<const IpMapping> mappings, const std::function<void()>& run_fn) {
     MEMORY_BASIC_INFORMATION find_me_mbi{};
     MEMORY_BASIC_INFORMATION from_mbi{};
     MEMORY_BASIC_INFORMATION to_mbi{};
@@ -309,7 +352,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, uint8_t* to, size_t len
 
     auto si = system_info();
     auto* from_page_start = align_down(from, si.page_size);
-    auto* from_page_end = align_up(from + len, si.page_size);
+    auto* from_page_end = align_up(from + from_len, si.page_size);
     auto* vp_start = reinterpret_cast<uint8_t*>(&VirtualProtect);
     auto* vp_end = vp_start + 0x20;
 
@@ -331,7 +374,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, uint8_t* to, size_t len
             TrapManager::instance = std::make_unique<TrapManager>();
         }
 
-        TrapManager::instance->add_trap(from, to, len);
+        TrapManager::instance->add_trap(from, from_len, to, to_len, mappings);
         trapped = true;
     }
 
@@ -346,7 +389,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, uint8_t* to, size_t len
             std::scoped_lock lock{TrapManager::mutex};
 
             if (TrapManager::instance != nullptr) {
-                TrapManager::instance->remove_trap(from);
+                TrapManager::instance->close_trap(from);
             }
         }
     } trap_remover{from, trapped};
@@ -354,12 +397,12 @@ std::expected<void, OsError> trap_threads(uint8_t* from, uint8_t* to, size_t len
     DWORD from_protect{};
     DWORD to_protect{};
 
-    if (!VirtualProtect(from, len, new_protect, &from_protect)) {
+    if (!VirtualProtect(from, from_len, new_protect, &from_protect)) {
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
-    if (!VirtualProtect(to, len, new_protect, &to_protect)) {
-        VirtualProtect(from, len, from_protect, &from_protect);
+    if (!VirtualProtect(to, to_len, new_protect, &to_protect)) {
+        VirtualProtect(from, from_len, from_protect, &from_protect);
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
@@ -372,12 +415,12 @@ std::expected<void, OsError> trap_threads(uint8_t* from, uint8_t* to, size_t len
     // non-executable would crash the next thread that runs them.
     DWORD unused{};
 
-    if (!VirtualProtect(to, len, to_protect, &unused)) {
-        VirtualProtect(to, len, PAGE_EXECUTE_READWRITE, &unused);
+    if (!VirtualProtect(to, to_len, to_protect, &unused)) {
+        VirtualProtect(to, to_len, PAGE_EXECUTE_READWRITE, &unused);
     }
 
-    if (!VirtualProtect(from, len, from_protect, &unused)) {
-        VirtualProtect(from, len, PAGE_EXECUTE_READWRITE, &unused);
+    if (!VirtualProtect(from, from_len, from_protect, &unused)) {
+        VirtualProtect(from, from_len, PAGE_EXECUTE_READWRITE, &unused);
     }
 
     return {};

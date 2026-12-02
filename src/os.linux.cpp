@@ -186,15 +186,19 @@ SystemInfo system_info() {
     return info;
 }
 
-std::expected<void, OsError> trap_threads([[maybe_unused]] uint8_t* from, [[maybe_unused]] uint8_t* to,
-    [[maybe_unused]] size_t len, const std::function<void()>& run_fn) {
-    auto from_protect = vm_protect(from, len, VM_ACCESS_RWX).value_or(0);
-    auto to_protect = vm_protect(to, len, VM_ACCESS_RWX).value_or(0);
+std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_len, uint8_t* to, size_t to_len,
+    [[maybe_unused]] std::span<const IpMapping> mappings, const std::function<void()>& run_fn) {
+    auto from_protect = vm_protect(from, from_len, VM_ACCESS_RWX).value_or(0);
+    auto to_protect = vm_protect(to, to_len, VM_ACCESS_RWX).value_or(0);
     run_fn();
-    vm_protect(to, len, to_protect);
-    vm_protect(from, len, from_protect);
+    vm_protect(to, to_len, to_protect);
+    vm_protect(from, from_len, from_protect);
 
     return {};
+}
+
+std::expected<void, OsError> trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn) {
+    return trap_threads(from, len, to, len, {}, run_fn);
 }
 
 void shutdown() {

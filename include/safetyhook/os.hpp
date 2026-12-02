@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <span>
 #else
 import std.compat;
 #endif
@@ -67,11 +68,25 @@ SystemInfo SAFETYHOOK_API system_info();
 
 using ThreadContext = void*;
 
-/// @brief Makes [from, from + len) and [to, to + len) writable, runs run_fn, then restores the old protection.
-/// @details While run_fn runs, threads that execute inside [from, from + len) are redirected to the same offset
-/// in [to, to + len). The trap only exists for the duration of the call.
+/// @brief Tells trap_threads where to move a thread that is stopped at an instruction boundary.
+/// @details Both offsets are byte offsets from the start of the respective range.
+struct IpMapping {
+    size_t from_offset;
+    size_t to_offset;
+};
+
+/// @brief Makes [from, from + from_len) and [to, to + to_len) writable and runs run_fn.
+/// @details While run_fn runs, a thread that stops at from + m.from_offset for some m in `mappings` is redirected to
+/// to + m.to_offset. A thread stopped anywhere else inside [from, from + from_len) is not moved and keeps waiting until
+/// the call returns. Relocated instructions can change size, so offsets are not the same on both sides. The trap only
+/// exists for the duration of the call. Pages are restored afterwards.
 /// @return FAILED_TO_QUERY if either range is not committed memory, FAILED_TO_PROTECT if either range could not be
 /// made writable. run_fn is not called on error.
+[[nodiscard]] std::expected<void, OsError> SAFETYHOOK_API trap_threads(uint8_t* from, size_t from_len, uint8_t* to,
+    size_t to_len, std::span<const IpMapping> mappings, const std::function<void()>& run_fn);
+
+/// @brief Same as above for two ranges of equal length that are copies of each other: a thread at from + i moves to
+/// to + i for every i in [0, len).
 [[nodiscard]] std::expected<void, OsError> SAFETYHOOK_API trap_threads(
     uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn);
 

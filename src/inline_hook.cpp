@@ -206,6 +206,8 @@ InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
         m_trampoline = std::move(other.m_trampoline);
         m_trampoline_size = other.m_trampoline_size;
         m_original_bytes = std::move(other.m_original_bytes);
+        m_ip_map = std::move(other.m_ip_map);
+        m_relocated_size = other.m_relocated_size;
         m_patch_bytes = std::move(other.m_patch_bytes);
         m_enabled = other.m_enabled;
         m_type = other.m_type;
@@ -213,6 +215,7 @@ InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
         other.m_target = nullptr;
         other.m_destination = nullptr;
         other.m_trampoline_size = 0;
+        other.m_relocated_size = 0;
         other.m_enabled = false;
         other.m_type = Type::Unset;
     }
@@ -343,6 +346,7 @@ static bool is_short_jcc(const ZydisDecodedInstruction& ix) {
 
 std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<Allocator>& allocator) {
     m_original_bytes.clear();
+    m_ip_map.clear();
 
     // Where each stolen instruction starts in the original code and in the trampoline. Relocated instructions can be
     // longer than the originals, so a branch into the stolen range has to be translated through this table.
@@ -406,6 +410,11 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
     }
 
     m_trampoline_size = relocated_size + sizeof(TrampolineEpilogueE9);
+    m_relocated_size = static_cast<size_t>(relocated_size);
+
+    for (const auto& entry : stolen) {
+        m_ip_map.push_back({static_cast<size_t>(entry.original_offset), static_cast<size_t>(entry.trampoline_offset)});
+    }
 
     auto trampoline_allocation = allocator->allocate_near(desired_addresses, m_trampoline_size);
 
@@ -586,6 +595,7 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 #if SAFETYHOOK_ARCH_X86_64
 std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr<Allocator>& allocator) {
     m_original_bytes.clear();
+    m_ip_map.clear();
     m_trampoline_size = sizeof(TrampolineEpilogueFF);
     ZydisDecodedInstruction ix{};
     bool saw_branch = false;
@@ -608,9 +618,13 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
             return std::unexpected{Error::ip_relative_instruction_out_of_range(ip)};
         }
 
+        // The FF trampoline copies the stolen bytes unchanged, so offsets are the same on both sides.
+        m_ip_map.push_back({m_original_bytes.size(), m_original_bytes.size()});
         m_original_bytes.insert(m_original_bytes.end(), ip, ip + ix.length);
         m_trampoline_size += ix.length;
     }
+
+    m_relocated_size = m_original_bytes.size();
 
     auto trampoline_allocation = allocator->allocate(m_trampoline_size);
 
@@ -650,38 +664,40 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
     std::optional<Error> error;
 
     // jmp from original to trampoline.
-    auto trap_result = trap_threads(m_target, m_trampoline.data(), m_original_bytes.size(), [this, &error] {
-        // Somebody else may have patched the function since the prologue was captured. Writing over their bytes would
-        // corrupt their hook, and our trampoline would no longer match the code it replaces.
-        if (!std::equal(m_original_bytes.begin(), m_original_bytes.end(), m_target)) {
-            error = Error::target_modified(m_target);
-            return;
-        }
-
-        if (m_type == Type::E9) {
-            auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
-                m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
-
-            if (auto result = emit_jmp_e9(m_target,
-                    reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination), m_original_bytes.size());
-                !result) {
-                error = result.error();
+    auto trap_result = trap_threads(
+        m_target, m_original_bytes.size(), m_trampoline.data(), m_relocated_size, m_ip_map, [this, &error] {
+            // Somebody else may have patched the function since the prologue was captured. Writing over their bytes
+            // would corrupt their hook, and our trampoline would no longer match the code it replaces.
+            if (!std::equal(m_original_bytes.begin(), m_original_bytes.end(), m_target)) {
+                error = Error::target_modified(m_target);
+                return;
             }
-        }
+
+            if (m_type == Type::E9) {
+                auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
+                    m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
+
+                if (auto result = emit_jmp_e9(m_target,
+                        reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination), m_original_bytes.size());
+                    !result) {
+                    error = result.error();
+                }
+            }
 
 #if SAFETYHOOK_ARCH_X86_64
-        if (m_type == Type::FF) {
-            if (auto result = emit_jmp_ff(m_target, m_destination, m_target + sizeof(JmpFF), m_original_bytes.size());
-                !result) {
-                error = result.error();
+            if (m_type == Type::FF) {
+                if (auto result =
+                        emit_jmp_ff(m_target, m_destination, m_target + sizeof(JmpFF), m_original_bytes.size());
+                    !result) {
+                    error = result.error();
+                }
             }
-        }
 #endif
 
-        if (!error) {
-            m_patch_bytes.assign(m_target, m_target + m_original_bytes.size());
-        }
-    });
+            if (!error) {
+                m_patch_bytes.assign(m_target, m_target + m_original_bytes.size());
+            }
+        });
 
     if (!trap_result) {
         return std::unexpected{Error::failed_to_unprotect(m_target)};
@@ -705,16 +721,25 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
 
     bool target_modified = false;
 
-    auto trap_result = trap_threads(m_trampoline.data(), m_target, m_original_bytes.size(), [this, &target_modified] {
-        // If the bytes are no longer our jump, another hooker patched over it. Restoring the original bytes would
-        // erase their hook; their trampoline may also still run through ours, so leave everything as it is.
-        if (!std::equal(m_patch_bytes.begin(), m_patch_bytes.end(), m_target)) {
-            target_modified = true;
-            return;
-        }
+    // A thread stopped inside the trampoline goes back to the matching instruction of the original code.
+    std::vector<IpMapping> trampoline_to_target{};
+    trampoline_to_target.reserve(m_ip_map.size());
 
-        std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target);
-    });
+    for (const auto& entry : m_ip_map) {
+        trampoline_to_target.push_back({entry.to_offset, entry.from_offset});
+    }
+
+    auto trap_result = trap_threads(m_trampoline.data(), m_relocated_size, m_target, m_original_bytes.size(),
+        trampoline_to_target, [this, &target_modified] {
+            // If the bytes are no longer our jump, another hooker patched over it. Restoring the original bytes would
+            // erase their hook; their trampoline may also still run through ours, so leave everything as it is.
+            if (!std::equal(m_patch_bytes.begin(), m_patch_bytes.end(), m_target)) {
+                target_modified = true;
+                return;
+            }
+
+            std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target);
+        });
 
     // The original bytes were not written back: the target still jumps into the trampoline.
     if (!trap_result) {
