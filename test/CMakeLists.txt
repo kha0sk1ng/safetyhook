@@ -9,7 +9,9 @@ set(SAFETYHOOK_TEST_SOURCES
     vmt_targets.cpp
 )
 
-if(WIN32)
+# These tests fault on purpose and catch it with SEH (__try/__except), which MinGW's g++ does not support.
+# MSVC is also true for clang-cl.
+if(WIN32 AND MSVC)
     list(APPEND SAFETYHOOK_TEST_SOURCES os.windows.cpp)
 endif()
 

@@ -148,6 +148,27 @@ constexpr unsigned long long kDirectionFlag = 0x400;
 volatile int g_df_seen_in_callback = -1;
 } // namespace
 
+#ifdef _MSC_VER
+#include <intrin.h>
+
+static unsigned long long read_flags() {
+    return __readeflags();
+}
+
+static void write_flags(unsigned long long value) {
+    __writeeflags(value);
+}
+#else
+// gcc (mingw) has no __readeflags; it only exposes the builtins.
+static unsigned long long read_flags() {
+    return __builtin_ia32_readeflags_u64();
+}
+
+static void write_flags(unsigned long long value) {
+    __builtin_ia32_writeeflags_u64(value);
+}
+#endif
+
 // The Windows x64 ABI requires DF=0 on entry to any function, so the stub must clear it before calling the callback.
 TEST(MidHook, CallbackRunsWithDirectionFlagClear) {
     struct Target {
@@ -159,7 +180,7 @@ TEST(MidHook, CallbackRunsWithDirectionFlagClear) {
 
     struct Hook {
         static void on_hit(SafetyHookContext& ctx) {
-            g_df_seen_in_callback = (__readeflags() & kDirectionFlag) ? 1 : 0;
+            g_df_seen_in_callback = (read_flags() & kDirectionFlag) ? 1 : 0;
             // The saved flags must still be the caller's flags (DF=1) so they are restored on exit.
             if (!(ctx.rflags & kDirectionFlag)) {
                 g_df_seen_in_callback = 2;
@@ -172,10 +193,10 @@ TEST(MidHook, CallbackRunsWithDirectionFlagClear) {
     auto hook = std::move(*hook_result);
 
     g_df_seen_in_callback = -1;
-    __writeeflags(__readeflags() | kDirectionFlag);
+    write_flags(read_flags() | kDirectionFlag);
     const int result = add_42(1);
-    const bool df_after = (__readeflags() & kDirectionFlag) != 0;
-    __writeeflags(__readeflags() & ~kDirectionFlag);
+    const bool df_after = (read_flags() & kDirectionFlag) != 0;
+    write_flags(read_flags() & ~kDirectionFlag);
 
     EXPECT_EQ(result, 43);
     EXPECT_EQ(g_df_seen_in_callback, 0) << "callback entered with DF=1 (or saved rflags lost DF)";
