@@ -33,6 +33,7 @@ public:
             UNSUPPORTED_INSTRUCTION_IN_TRAMPOLINE, ///< An unsupported instruction was found in the trampoline.
             FAILED_TO_UNPROTECT,                   ///< Failed to unprotect memory.
             NOT_ENOUGH_SPACE,                      ///< Not enough space to create the hook.
+            TARGET_MODIFIED,                       ///< The target bytes differ from what this hook expects.
         } type;
 
         /// @brief Extra information about the error.
@@ -107,6 +108,16 @@ public:
         [[nodiscard]] static Error not_enough_space(uint8_t* ip) {
             Error error{};
             error.type = NOT_ENOUGH_SPACE;
+            error.ip = ip;
+            return error;
+        }
+
+        /// @brief Create a TARGET_MODIFIED error.
+        /// @param ip The address whose bytes changed.
+        /// @return The new TARGET_MODIFIED error.
+        [[nodiscard]] static Error target_modified(uint8_t* ip) {
+            Error error{};
+            error.type = TARGET_MODIFIED;
             error.ip = ip;
             return error;
         }
@@ -359,6 +370,7 @@ private:
     uint8_t* m_destination{};
     Allocation m_trampoline{};
     std::vector<uint8_t> m_original_bytes{};
+    std::vector<uint8_t> m_patch_bytes{}; // What enable() wrote over the target, used to detect third-party patches.
     uintptr_t m_trampoline_size{};
     std::recursive_mutex m_mutex{};
     bool m_enabled{};

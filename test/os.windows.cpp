@@ -194,3 +194,93 @@ TEST(InlineHookTrap, DisableReportsErrorAndKeepsTrampolineWhenTargetCannotBeRest
     ASSERT_NE(VirtualQuery(trampoline, &mbi, sizeof(mbi)), 0u);
     EXPECT_EQ(mbi.State, static_cast<DWORD>(MEM_COMMIT));
 }
+
+namespace {
+
+// Writes `bytes` into the (RWX) test page the way a third-party hooker would, bypassing SafetyHook.
+void poke(uint8_t* where, std::initializer_list<uint8_t> bytes) {
+    std::copy(bytes.begin(), bytes.end(), where);
+    FlushInstructionCache(GetCurrentProcess(), where, bytes.size());
+}
+
+} // namespace
+
+TEST(InlineHookTarget, EnableRefusesWhenTargetBytesChangedSinceCreate) {
+    CodePage page;
+    auto hook = safetyhook::InlineHook::create(page.code, hooked_fn, safetyhook::InlineHook::StartDisabled);
+    ASSERT_TRUE(hook.has_value());
+
+    // Somebody else hooked the function after we captured its prologue: writing our jump would corrupt theirs.
+    poke(page.code, {0xE9, 0x01, 0x02, 0x03, 0x04});
+
+    auto result = hook->enable();
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().type, safetyhook::InlineHook::Error::TARGET_MODIFIED);
+    EXPECT_FALSE(hook->enabled());
+    EXPECT_EQ(page.code[1], 0x01);
+}
+
+TEST(InlineHookTarget, DisableRefusesWhenTargetWasPatchedByAnotherHooker) {
+    CodePage page;
+    auto hook = safetyhook::InlineHook::create(page.code, hooked_fn);
+    ASSERT_TRUE(hook.has_value());
+    ASSERT_TRUE(hook->enabled());
+
+    poke(page.code, {0xE9, 0x01, 0x02, 0x03, 0x04});
+
+    auto result = hook->disable();
+
+    // Restoring our saved bytes would erase the other hook and leave it half-working.
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().type, safetyhook::InlineHook::Error::TARGET_MODIFIED);
+    EXPECT_TRUE(hook->enabled());
+    EXPECT_EQ(page.code[1], 0x01);
+}
+
+TEST(InlineHookTarget, DisableSucceedsWhenTargetIsUntouched) {
+    CodePage page;
+    auto hook = safetyhook::InlineHook::create(page.code, hooked_fn);
+    ASSERT_TRUE(hook.has_value());
+
+    EXPECT_TRUE(hook->disable().has_value());
+    EXPECT_EQ(page.code[0], 0xB8);
+    EXPECT_TRUE(hook->enable().has_value());
+}
+
+TEST(InlineHookTarget, FunctionShorterThanJumpIsRejectedInsteadOfStealingNextFunction) {
+    CodePage page;
+    // `ret` followed by the start of an unrelated function: neither hook type may take bytes past the ret.
+    poke(page.code, {0xC3, 0x55, 0x48, 0x89, 0xE5, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+                        0x90, 0x90, 0x90, 0x90});
+
+    auto hook = safetyhook::InlineHook::create(page.code, hooked_fn, safetyhook::InlineHook::StartDisabled);
+
+    ASSERT_FALSE(hook.has_value());
+    EXPECT_EQ(hook.error().type, safetyhook::InlineHook::Error::NOT_ENOUGH_SPACE);
+}
+
+TEST(InlineHookTarget, ReturnFollowedByInt3PaddingIsHookable) {
+    CodePage page;
+    poke(page.code, {0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC});
+
+    auto hook = safetyhook::InlineHook::create(page.code, hooked_fn, safetyhook::InlineHook::StartDisabled);
+
+    EXPECT_TRUE(hook.has_value());
+}
+
+TEST(InlineHookTarget, FunctionEndingAtTheLastReadableByteOfAPageIsHookable) {
+    auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    ASSERT_NE(base, nullptr);
+    DWORD old{};
+    ASSERT_TRUE(VirtualProtect(base + 0x1000, 0x1000, PAGE_NOACCESS, &old));
+
+    auto* code = base + 0x1000 - 6;
+    poke(code, {0x90, 0x90, 0x90, 0x90, 0x90, 0xC3});
+
+    auto hook = safetyhook::InlineHook::create(code, hooked_fn, safetyhook::InlineHook::StartDisabled);
+    EXPECT_TRUE(hook.has_value());
+
+    hook->reset();
+    VirtualFree(base, 0, MEM_RELEASE);
+}

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <iterator>
 #include <optional>
 
@@ -189,6 +190,7 @@ InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
         m_trampoline = std::move(other.m_trampoline);
         m_trampoline_size = other.m_trampoline_size;
         m_original_bytes = std::move(other.m_original_bytes);
+        m_patch_bytes = std::move(other.m_patch_bytes);
         m_enabled = other.m_enabled;
         m_type = other.m_type;
 
@@ -217,8 +219,17 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
 
     if (auto e9_result = e9_hook(allocator); !e9_result) {
 #if SAFETYHOOK_ARCH_X86_64
+        // The far jump only helps when no trampoline could be placed within +-2GB of the target. Every other failure
+        // (undecodable bytes, too little space, unsupported instruction) would hit the far hook just the same, and
+        // its error would hide the real reason, so the E9 error is what the caller sees.
+        const auto error_type = e9_result.error().type;
+
+        if (error_type != Error::BAD_ALLOCATION && error_type != Error::IP_RELATIVE_INSTRUCTION_OUT_OF_RANGE) {
+            return e9_result;
+        }
+
         if (auto ff_result = ff_hook(allocator); !ff_result) {
-            return ff_result;
+            return e9_result;
         }
 #elif SAFETYHOOK_ARCH_X86_32
         return e9_result;
@@ -226,6 +237,18 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
     }
 
     return {};
+}
+
+// True if `ix` is a ret reached straight from the function entry while the hook still needs bytes up to `end` that are
+// not int3 padding: those bytes most likely belong to the next function. After a branch the ret may just be a skipped
+// early exit with the real code behind it, so `saw_branch` turns the check off.
+static bool steals_past_function_end(
+    const ZydisDecodedInstruction& ix, const uint8_t* ip, const uint8_t* end, bool saw_branch) {
+    if (saw_branch || ix.mnemonic != ZYDIS_MNEMONIC_RET) {
+        return false;
+    }
+
+    return std::any_of(ip + ix.length, end, [](uint8_t byte) { return byte != 0xCC; });
 }
 
 // True for the short branches that have no 0F-prefixed near form: loopne, loope, loop and jrcxz/jecxz.
@@ -252,11 +275,18 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 
     std::vector<uint8_t*> desired_addresses{m_target};
     ZydisDecodedInstruction ix{};
+    bool saw_branch = false;
 
     for (auto ip = m_target; ip < m_target + sizeof(JmpE9); ip += ix.length) {
         if (!decode(&ix, ip)) {
             return std::unexpected{Error::failed_to_decode_instruction(ip)};
         }
+
+        if (steals_past_function_end(ix, ip, m_target + sizeof(JmpE9), saw_branch)) {
+            return std::unexpected{Error::not_enough_space(ip)};
+        }
+
+        saw_branch = saw_branch || ix.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE;
 
         stolen.push_back({ip - m_target, relocated_size});
         m_original_bytes.insert(m_original_bytes.end(), ip, ip + ix.length);
@@ -472,11 +502,18 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
     m_original_bytes.clear();
     m_trampoline_size = sizeof(TrampolineEpilogueFF);
     ZydisDecodedInstruction ix{};
+    bool saw_branch = false;
 
     for (auto ip = m_target; ip < m_target + sizeof(JmpFF) + sizeof(uintptr_t); ip += ix.length) {
         if (!decode(&ix, ip)) {
             return std::unexpected{Error::failed_to_decode_instruction(ip)};
         }
+
+        if (steals_past_function_end(ix, ip, m_target + sizeof(JmpFF) + sizeof(uintptr_t), saw_branch)) {
+            return std::unexpected{Error::not_enough_space(ip)};
+        }
+
+        saw_branch = saw_branch || ix.meta.branch_type != ZYDIS_BRANCH_TYPE_NONE;
 
         // We can't support any instruction that is IP relative here because
         // ff_hook should only be called if e9_hook failed indicating that
@@ -528,6 +565,13 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
 
     // jmp from original to trampoline.
     auto trap_result = trap_threads(m_target, m_trampoline.data(), m_original_bytes.size(), [this, &error] {
+        // Somebody else may have patched the function since the prologue was captured. Writing over their bytes would
+        // corrupt their hook, and our trampoline would no longer match the code it replaces.
+        if (!std::equal(m_original_bytes.begin(), m_original_bytes.end(), m_target)) {
+            error = Error::target_modified(m_target);
+            return;
+        }
+
         if (m_type == Type::E9) {
             auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
                 m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
@@ -547,6 +591,10 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
             }
         }
 #endif
+
+        if (!error) {
+            m_patch_bytes.assign(m_target, m_target + m_original_bytes.size());
+        }
     });
 
     if (!trap_result) {
@@ -569,12 +617,26 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
         return {};
     }
 
-    auto trap_result = trap_threads(m_trampoline.data(), m_target, m_original_bytes.size(),
-        [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); });
+    bool target_modified = false;
+
+    auto trap_result = trap_threads(m_trampoline.data(), m_target, m_original_bytes.size(), [this, &target_modified] {
+        // If the bytes are no longer our jump, another hooker patched over it. Restoring the original bytes would
+        // erase their hook; their trampoline may also still run through ours, so leave everything as it is.
+        if (!std::equal(m_patch_bytes.begin(), m_patch_bytes.end(), m_target)) {
+            target_modified = true;
+            return;
+        }
+
+        std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target);
+    });
 
     // The original bytes were not written back: the target still jumps into the trampoline.
     if (!trap_result) {
         return std::unexpected{Error::failed_to_unprotect(m_target)};
+    }
+
+    if (target_modified) {
+        return std::unexpected{Error::target_modified(m_target)};
     }
 
     m_enabled = false;
