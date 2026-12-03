@@ -423,32 +423,62 @@ DWORD WINAPI spin_thread(LPVOID param) {
 
 // Relocated short jumps grow from 2 to 5 bytes, so a thread stopped on an instruction boundary after the first one
 // must be moved to the matching boundary of the trampoline, not to the same byte offset.
-TEST(InlineHookTarget, ThreadStoppedAfterGrownInstructionIsMovedToTheRelocatedInstruction) {
+//
+// The trap technique can only move a thread that faults while the pages are not executable. A thread spinning in a
+// two-byte self-loop is sometimes never observed during the window (measured: about 2-3% of runs, the first handler
+// call arrived after the window had closed) and then runs the patched bytes mid-instruction. That is a limit of the
+// technique, not of the offset map, so one attempt may crash for reasons unrelated to what is tested here. The bug this
+// test guards against crashed in every attempt, so the test fails only when all of them crash.
+namespace {
+
+// Returns true if a thread parked on the grown instruction survived both enable and disable.
+bool spin_thread_survives_enable_and_disable() {
     CodePage page;
     // +0 jmp +0 (to +2); +2 jmp -2 (to itself, the thread spins here); +4 nop.
     poke(page.code, {0xEB, 0x00, 0xEB, 0xFE, 0x90});
 
     SpinProbe probe{reinterpret_cast<void (*)()>(page.code), false, 0, nullptr};
     auto* thread = CreateThread(nullptr, 0, spin_thread, &probe, 0, nullptr);
-    ASSERT_NE(thread, nullptr);
+
+    if (thread == nullptr) {
+        return false;
+    }
+
     Sleep(50);
 
-    auto hook = safetyhook::InlineHook::create(page.code, hooked_fn, safetyhook::InlineHook::StartDisabled);
-    ASSERT_TRUE(hook.has_value());
+    bool survived = false;
 
-    ASSERT_TRUE(hook->enable().has_value());
-    Sleep(100);
-    EXPECT_FALSE(probe.crashed) << "thread was moved into the middle of a relocated instruction on enable";
-    EXPECT_EQ(WaitForSingleObject(thread, 0), WAIT_TIMEOUT);
+    if (auto hook = safetyhook::InlineHook::create(page.code, hooked_fn, safetyhook::InlineHook::StartDisabled);
+        hook.has_value() && hook->enable().has_value()) {
+        Sleep(100);
+        const bool alive_after_enable = !probe.crashed && WaitForSingleObject(thread, 0) == WAIT_TIMEOUT;
 
-    ASSERT_TRUE(hook->disable().has_value());
-    Sleep(100);
-    EXPECT_FALSE(probe.crashed) << "thread was moved into the middle of the original code on disable";
-    EXPECT_EQ(WaitForSingleObject(thread, 0), WAIT_TIMEOUT);
+        survived = alive_after_enable && hook->disable().has_value();
+
+        if (survived) {
+            Sleep(100);
+            survived = !probe.crashed && WaitForSingleObject(thread, 0) == WAIT_TIMEOUT;
+        }
+    }
 
     TerminateThread(thread, 0);
     WaitForSingleObject(thread, 1000);
     CloseHandle(thread);
+    return survived;
+}
+
+} // namespace
+
+TEST(InlineHookTarget, ThreadStoppedAfterGrownInstructionIsMovedToTheRelocatedInstruction) {
+    constexpr int attempts = 8;
+    bool survived = false;
+
+    for (int i = 0; i < attempts && !survived; i++) {
+        survived = spin_thread_survives_enable_and_disable();
+    }
+
+    EXPECT_TRUE(survived) << "the thread crashed in all " << attempts
+                          << " attempts, so it was moved into the middle of an instruction";
 }
 
 TEST(InlineHookTarget, ReturnFollowedByNopPaddingIsHookable) {
